@@ -22,15 +22,22 @@ export interface ResearchQuestion {
   closure?: string;
   reason?: string;
   claimId?: string;
+  answerEvidence?: string;
+  counterEvidence?: string;
+  reviewFingerprint?: string;
+  outcome?: 'answered' | 'partial' | 'disputed' | 'blocked' | 'exhausted' | 'deferred';
+  nextAction?: string;
 }
 
 export interface ResearchSource {
   id: string;
   title: string;
+  documentTitle?: string;
   url: string;
   family: string;
   retrievedAt: string;
   hash?: string;
+  originId?: string;
   requestedUrl?: string;
   error?: string;
   failure?: SourceFailure;
@@ -58,6 +65,10 @@ export interface ResearchInstruction {
 
 export interface DeepResearchState {
   planned?: boolean;
+  actionPlan?: boolean;
+  rebuilding?: boolean;
+  summaryRepair?: ResearchBriefing;
+  proseAudit?: { accepted: number; rewritten: number; rejected: { id: string; reason: string }[] };
   questions: ResearchQuestion[];
   sources: ResearchSource[];
   claims: ResearchClaim[];
@@ -91,6 +102,9 @@ export interface ResearchDocument {
 export class ResearchWorkspace {
   constructor(private readonly db: Database.Database) {
     db.exec(`
+      CREATE TABLE IF NOT EXISTS research_source_cache (
+        url TEXT PRIMARY KEY, retrieved_at TEXT NOT NULL, source TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS research_deep_state (
         session_id TEXT PRIMARY KEY REFERENCES research_sessions(id) ON DELETE CASCADE,
         state TEXT NOT NULL
@@ -113,9 +127,30 @@ export class ResearchWorkspace {
     `);
   }
 
+  cachedSource(url: string): ResearchSource | undefined {
+    const row = this.db.prepare('SELECT source FROM research_source_cache WHERE url = ? AND retrieved_at >= ?')
+      .get(url, new Date(Date.now() - 6 * 3600_000).toISOString()) as { source: string } | undefined;
+    return row ? JSON.parse(row.source) : undefined;
+  }
+
+  cacheSource(source: ResearchSource): void {
+    if (source.error || !source.passages.length) return;
+    for (const url of new Set([source.url, source.requestedUrl ?? source.url])) {
+      this.db.prepare('INSERT INTO research_source_cache VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET retrieved_at=excluded.retrieved_at, source=excluded.source')
+        .run(url, source.retrievedAt, JSON.stringify(source));
+    }
+  }
+
   getState(sessionId: string): DeepResearchState | undefined {
     const row = this.db.prepare('SELECT state FROM research_deep_state WHERE session_id = ?').get(sessionId) as { state: string } | undefined;
-    return row && JSON.parse(row.state);
+    if (!row) return;
+    const state: DeepResearchState = JSON.parse(row.state);
+    for (const question of state.questions) {
+      if (question.status !== 'answered' && question.outcome === 'answered') {
+        question.outcome = question.status === 'open' ? undefined : question.status;
+      }
+    }
+    return state;
   }
 
   saveState(sessionId: string, state: DeepResearchState): void {

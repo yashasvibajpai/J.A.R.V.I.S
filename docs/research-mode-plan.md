@@ -159,3 +159,10 @@ Compare the current pipeline, a fixed-query workflow with document retrieval, th
 | **4. Add steering and document workspaces** | Ship focus changes, new branch instructions, fact-checks and corrections, stop and reopen, and inspectable checkpoints. Support multiple named documents, append, merge, trim, revision restore, and Markdown, PDF, and research bundle exports. Test concurrent user and agent edits, correction propagation, and stopping during quota waits. |
 | **5. Add the tabbed dashboard** | Wire the existing TUI conventions to persisted mission snapshots, controls, and usage. Verify live refresh, correct call and token attribution, stop during a quota wait, keyboard-only operation, and plain-text fallback. |
 | **6. Evaluate and release deep mode** | Run matched-work and autonomous-stop evaluations. Tune the breadth, depth, and tangent selection using reviewed cases. Release deep mode once it improves useful lead follow-through and report quality while keeping the brief, queue controls, and provider limits working. |
+
+
+## Follow-up from the polymath run
+
+The publication worker keeps accepted body paragraphs and gives a rejected executive summary one separate rewrite and audit. Use `/research rebuild <id>` on a terminal deep mission with audited evidence to create a fresh report revision from the saved ledger. Use `/research -d --action-plan <topic>` when the goal is a practical sequence of decisions, projects, and milestones.
+
+The dashboard Performance tab and diagnostics report active step time, scheduled quota waits, skipped routes, and publication decisions. Provider-level controls include Groq output-token limits, model suspension for repeated timeouts and invalid responses, and a shared NIM token reserve for synthesis and final audit.

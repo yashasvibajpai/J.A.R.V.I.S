@@ -1,10 +1,12 @@
-import type { ProviderProfile, ProviderState } from './SmartRouter.js';
+import { createHash } from 'node:crypto';
+import type { ProviderProfile, ProviderState, RateLimits } from './SmartRouter.js';
 
 import { AnthropicAdapter } from '../adapters/AnthropicAdapter.js';
 import { OpenAIAdapter } from '../adapters/OpenAIAdapter.js';
 import { OllamaAdapter } from '../adapters/OllamaAdapter.js';
 import { OllamaCloudAdapter } from '../adapters/OllamaCloudAdapter.js';
 import { OpenAICompatibleAdapter } from '../adapters/OpenAICompatibleAdapter.js';
+import { nvidiaResearchBaseURL, nvidiaResearchKey, nvidiaResearchProviderId, selectedNvidiaResearchModels } from './NvidiaResearchModels.js';
 
 // ─── Default Provider State ──────────────────────────────────────────────────
 
@@ -20,6 +22,54 @@ function freshState(): ProviderState {
     minuteWindowStart: now,
     dayWindowStart: now,
   };
+}
+
+function configuredLimits(prefix: string, limits: RateLimits): RateLimits {
+  const resolved = { ...limits };
+  const fields = [['RPM', 'rpm'], ['RPD', 'rpd'], ['TPM', 'tokensPerMinute'], ['OTPM', 'outputTokensPerMinute'], ['TPD', 'tokensPerDay']] as const;
+  for (const [suffix, key] of fields) {
+    const raw = process.env[prefix + suffix];
+    if (!raw?.trim()) continue;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${prefix + suffix} must be a positive integer`);
+    resolved[key] = value;
+  }
+  return resolved;
+}
+
+function nvidiaResearchProfiles(): ProviderProfile[] {
+  if (process.env.JARVIS_NVIDIA_NIM_ENABLED !== 'true') return [];
+  const apiKey = nvidiaResearchKey();
+  if (!apiKey) {
+    console.warn('[registry] NVIDIA NIM enabled but no Developer Program API key is configured');
+    return [];
+  }
+  const models = selectedNvidiaResearchModels();
+  const providerId = nvidiaResearchProviderId;
+  // Keep quotas and suspensions shared across workers using the same key, without storing the key.
+  const keyFingerprint = createHash('sha256').update(apiKey).digest('hex').slice(0, 24);
+  const quotaKey = `${providerId}/${keyFingerprint}`;
+  const state = freshState();
+  const limits = configuredLimits('JARVIS_NVIDIA_NIM_', { rpm: 5, rpd: 100, tokensPerMinute: 24_000, tokensPerDay: 300_000 });
+  console.log(`[registry] NVIDIA NIM research pool configured with ${models.length} Free Endpoint models`);
+  return models.map(model => ({
+    provider: new OpenAICompatibleAdapter({
+      apiKey, baseURL: nvidiaResearchBaseURL, model: model.id, providerId, contextWindow: model.contextWindow,
+      chatParameters: model.chatParameters,
+    }),
+    providerId, modelId: model.id, quotaKey, limits, state, contextWindow: model.contextWindow, tier: 'free',
+    scores: { general: 0, coding: 0, reasoning: model.reasoning, creative: 0, quick: 0, tool_use: 0, embedding: 0 },
+    researchPool: {
+      ranks: model.ranks,
+      nativeSchema: model.nativeSchema,
+      preferredInputTokens: model.preferredInputTokens,
+      modelQuota: {
+        key: `${quotaKey}/${model.id}`,
+        limits: configuredLimits(`JARVIS_NVIDIA_NIM_${model.id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_`, limits),
+        state: freshState(),
+      },
+    },
+  }));
 }
 
 // ─── Provider Registry Builder ───────────────────────────────────────────────
@@ -76,7 +126,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       providerId: 'groq',
       modelId: groqModel.includes('/') ? groqModel.split('/')[1] : groqModel,
       scores: { general: 8, coding: 8, reasoning: 9, creative: 7, quick: 10, tool_use: 8, embedding: 0 },
-      limits: { rpm: 30, rpd: 14400, tokensPerDay: 500_000 },
+      limits: { rpm: 30, rpd: 14400, tokensPerDay: 500_000, tokensPerMinute: 8000, outputTokensPerMinute: 1000 },
       state: freshState(),
       tier: 'free',
       contextWindow: 128_000,
@@ -97,6 +147,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       }),
       providerId: 'cerebras',
       modelId: 'llama3.3-70b',
+      excludeFromResearch: true,
       scores: { general: 7, coding: 7, reasoning: 6, creative: 6, quick: 9, tool_use: 6, embedding: 0 },
       limits: { rpm: 30, rpd: 1000, tokensPerDay: 1_000_000 },
       state: freshState(),
@@ -176,23 +227,25 @@ export function buildProviderRegistry(): ProviderProfile[] {
     console.log('[registry] ✓ Ollama Cloud registered — free tier');
   }
 
-  // ─── Local Providers (unlimited, always-on) ─────────────────────────────
+  // ─── Local Providers ───────────────────────────────────────────────────
 
   // Ollama Local — runs on your hardware, no limits
-  profiles.push({
-    provider: new OllamaAdapter(
-      process.env.OLLAMA_HOST || 'http://localhost:11434',
-      process.env.OLLAMA_MODEL || 'gemma4:e2B'
-    ),
-    providerId: 'ollama-local',
-    modelId: process.env.OLLAMA_MODEL || 'gemma4:e2B',
-    scores: { general: 6, coding: 5, reasoning: 5, creative: 5, quick: 6, tool_use: 5, embedding: 10 },
-    limits: { rpm: 999, rpd: 999999, tokensPerDay: 999_999_999 }, // effectively unlimited
-    state: freshState(),
-    tier: 'local',
-    contextWindow: 8192,
-  });
-  console.log('[registry] ✓ Ollama Local registered — unlimited (768-dim embeddings)');
+  if (process.env.OLLAMA_LOCAL_ENABLED !== 'false') {
+    profiles.push({
+      provider: new OllamaAdapter(
+        process.env.OLLAMA_HOST || 'http://localhost:11434',
+        process.env.OLLAMA_MODEL || 'gemma4:e2B'
+      ),
+      providerId: 'ollama-local',
+      modelId: process.env.OLLAMA_MODEL || 'gemma4:e2B',
+      scores: { general: 6, coding: 5, reasoning: 5, creative: 5, quick: 6, tool_use: 5, embedding: 10 },
+      limits: { rpm: 999, rpd: 999999, tokensPerDay: 999_999_999 }, // effectively unlimited
+      state: freshState(),
+      tier: 'local',
+      contextWindow: 8192,
+    });
+    console.log('[registry] ✓ Ollama Local registered — unlimited (768-dim embeddings)');
+  }
 
   // ─── Paid Providers (fallback when all free exhausted) ──────────────────
 
@@ -229,15 +282,9 @@ export function buildProviderRegistry(): ProviderProfile[] {
   for (const profile of profiles) {
     if (profile.tier !== 'free') continue;
     const prefix = `JARVIS_${profile.providerId.toUpperCase().replaceAll('-', '_')}_`;
-    const limits = [['RPM', 'rpm'], ['RPD', 'rpd'], ['TPM', 'tokensPerMinute'], ['TPD', 'tokensPerDay']] as const;
-    for (const [suffix, key] of limits) {
-      const raw = process.env[prefix + suffix];
-      if (!raw?.trim()) continue;
-      const value = Number(raw);
-      if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${prefix + suffix} must be a positive integer`);
-      profile.limits[key] = value;
-    }
+    profile.limits = configuredLimits(prefix, profile.limits);
   }
+  profiles.push(...nvidiaResearchProfiles());
 
   const freeTierCount = profiles.filter(p => p.tier === 'free').length;
   const localCount = profiles.filter(p => p.tier === 'local').length;

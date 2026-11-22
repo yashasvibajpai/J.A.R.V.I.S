@@ -30,11 +30,16 @@ export class SQLiteProviderQuota {
   }
 
   update<T>(providerId: string, initial: ProviderState, apply: (state: ProviderState) => T): T {
+    return this.updateMany([{ key: providerId, initial }], ([state]) => apply(state));
+  }
+
+  updateMany<T>(scopes: { key: string; initial: ProviderState }[], apply: (states: ProviderState[]) => T): T {
     return this.db.transaction(() => {
-      const state = this.read(providerId) ?? initial;
-      const result = apply(state);
-      this.db.prepare(`INSERT INTO provider_quota VALUES (?, ?)
-        ON CONFLICT(provider_id) DO UPDATE SET state = excluded.state`).run(providerId, JSON.stringify(state));
+      const states = scopes.map(({ key, initial }) => this.read(key) ?? initial);
+      const result = apply(states);
+      const save = this.db.prepare(`INSERT INTO provider_quota VALUES (?, ?)
+        ON CONFLICT(provider_id) DO UPDATE SET state = excluded.state`);
+      scopes.forEach(({ key }, index) => save.run(key, JSON.stringify(states[index])));
       return result;
     }).immediate();
   }

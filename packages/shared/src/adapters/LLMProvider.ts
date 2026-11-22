@@ -37,6 +37,8 @@ export interface LLMOptions {
   freeOnly?: boolean;
   /** Report usage for an individually tracked request. The caller owns retries. */
   onUsage?: (usage: LLMTokenUsage) => void;
+  onFinishReason?: (reason: string) => void;
+  responseSchema?: { name: string; schema: Record<string, unknown> };
   signal?: AbortSignal;
 }
 

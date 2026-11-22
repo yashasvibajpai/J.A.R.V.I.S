@@ -23,6 +23,7 @@ const metadata = {
 };
 const viewport = {
     themeColor: "#03080e",
+    colorScheme: "dark",
     width: "device-width",
     initialScale: 1,
     maximumScale: 1
@@ -34,12 +35,12 @@ function RootLayout({ children }) {
             children: children
         }, void 0, false, {
             fileName: "[project]/packages/web/src/app/layout.tsx",
-            lineNumber: 27,
+            lineNumber: 28,
             columnNumber: 7
         }, this)
     }, void 0, false, {
         fileName: "[project]/packages/web/src/app/layout.tsx",
-        lineNumber: 26,
+        lineNumber: 27,
         columnNumber: 5
     }, this);
 }

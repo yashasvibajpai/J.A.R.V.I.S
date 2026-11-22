@@ -43,6 +43,7 @@ export class OllamaCloudAdapter implements LLMProvider {
       inputTokens: response.prompt_eval_count,
       outputTokens: response.eval_count,
     });
+    if (response.done_reason) options?.onFinishReason?.(response.done_reason);
     return response.message.content;
   }
 

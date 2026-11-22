@@ -1,6 +1,10 @@
 @import "https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap";
 /* [project]/packages/web/src/app/globals.css [app-client] (css) */
 :root {
+  --lightningcss-light: ;
+  --lightningcss-dark: initial;
+  color-scheme: dark;
+  accent-color: var(--accent);
   --bg-primary: #03080e;
   --bg-secondary: #0a121e;
   --bg-tertiary: #101c2e;
@@ -116,21 +120,32 @@ a:hover {
   text-decoration: underline;
 }
 
-::-webkit-scrollbar {
-  width: 6px;
+* {
+  scrollbar-color: var(--text-tertiary) transparent;
+  scrollbar-width: thin;
 }
 
-::-webkit-scrollbar-track {
-  background: none;
-}
+@supports not (scrollbar-color: auto) {
+  * {
+    scrollbar-width: auto;
+  }
 
-::-webkit-scrollbar-thumb {
-  background: var(--text-tertiary);
-  border-radius: var(--radius-full);
-}
+  ::-webkit-scrollbar {
+    width: 6px;
+  }
 
-::-webkit-scrollbar-thumb:hover {
-  background: var(--text-secondary);
+  ::-webkit-scrollbar-track {
+    background: none;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--text-tertiary);
+    border-radius: var(--radius-full);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--text-secondary);
+  }
 }
 
 .app-layout {

@@ -272,14 +272,20 @@ export class ResearchSourceReader {
       const canonicalTag = pdf ? undefined : text.match(/<link\b[^>]*>/gi)
         ?.find(tag => /\brel\s*=\s*['"]canonical['"]/i.test(tag));
       const canonical = canonicalTag?.match(/\bhref\s*=\s*(['"])(.*?)\1/i)?.[2];
+      const doiTag = pdf ? undefined : text.match(/<meta\b[^>]*>/gi)
+        ?.find(tag => /\bname\s*=\s*['"]citation_doi['"]/i.test(tag));
+      const declaredDoi = doiTag?.match(/\bcontent\s*=\s*(['"])(.*?)\1/i)?.[2]
+        ?.match(/10\.\d{4,9}\/[^\s"<>]+/i)?.[0].toLowerCase();
       let family = new URL(url).hostname;
       if (canonical) {
         try { family = new URL(canonicalResearchUrl(new URL(canonical, url).toString())).hostname; }
         catch { /* Treat invalid canonical metadata as unavailable. */ }
       }
+      const documentTitle = pdf ? undefined : cleanText(/<title\b[^>]*>([^]*?)<\/title>/i.exec(text)?.[1] ?? '');
       return {
-        url, title: title || cleanText(/<title\b[^>]*>([^]*?)<\/title>/i.exec(text)?.[1] ?? '') || url,
+        url, title: title || documentTitle || url, documentTitle: documentTitle || undefined,
         family: family.toLowerCase().replace(/^(www\.|m\.)/, ''),
+        originId: declaredDoi ? `doi:${declaredDoi}` : undefined,
         retrievedAt: new Date().toISOString(), hash: result.hash, passages,
       };
     }

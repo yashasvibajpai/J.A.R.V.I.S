@@ -641,6 +641,8 @@ async function handleSlashCommand(
 ${c.bold}Signature Agent Capabilities:${c.reset}
   ${c.brightGreen}/research <topic>${c.reset}          Start a background research mission
   ${c.brightGreen}/research -d <topic>${c.reset}       Investigate until the evidence is sufficient or leads are exhausted
+  ${c.brightGreen}/research -d --action-plan <topic>${c.reset}  Research a practical plan with projects and milestones
+  ${c.brightGreen}/research rebuild <id>${c.reset}     Rebuild a final briefing using saved evidence
   ${c.brightGreen}/research dashboard [id]${c.reset}   Open the interactive research monitor
   ${c.brightGreen}/research status [id]${c.reset}      Inspect progress, steps, findings, and model usage
   ${c.brightGreen}/research list${c.reset}             List all recent background research sessions
@@ -907,6 +909,17 @@ async function handleResearchCommand(
     return;
   }
 
+  if (subCmd === 'rebuild') {
+    if (!rest) console.log('Usage: /research rebuild <mission-id>');
+    else {
+      try {
+        engine.rebuildBriefing(rest);
+        console.log(`Queued a new briefing from existing evidence for ${rest}.`);
+      } catch (error) { console.error(String(error)); }
+    }
+    return;
+  }
+
   if (subCmd === 'report') {
     if (!rest) {
       console.log('Usage: /research report <mission-id>');
@@ -980,12 +993,14 @@ async function handleResearchCommand(
 
   // Otherwise treat entire rawInput as research topic
   const deep = /^(?:-d|--depth\s+deep)(?:\s+--(?=\s|$))?(?:\s+|$)/i.exec(rawInput.trim());
-  const topic = deep ? rawInput.trim().slice(deep[0].length).trim() : rawInput.trim();
+  const input = deep ? rawInput.trim().slice(deep[0].length).trim() : rawInput.trim();
+  const actionPlan = Boolean(deep && /^--action-plan(?:\s|$)/i.test(input));
+  const topic = actionPlan ? input.replace(/^--action-plan\s*/i, '') : input;
   if (!topic || (subCmd === '--depth' && !deep)) {
     console.log('Usage: /research -d <topic>');
     return;
   }
-  const session = await engine.startMission(topic, deep ? 'deep' : 'brief');
+  const session = await engine.startMission(topic, deep ? 'deep' : 'brief', actionPlan);
 
   console.log(`\n${c.cyan}┌─────────────────────────────────────────────────────────────┐${c.reset}`);
   console.log(`${c.cyan}│${c.reset} ${c.bold}${c.brightCyan}🚀 Autonomous Research Matrix Dispatched${c.reset}                   ${c.cyan}│${c.reset}`);

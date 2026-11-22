@@ -164,10 +164,28 @@ pnpm jarvis "What's the latest on Iran?"
 - Use `/research steer <id> focus on <area>` or `/research explore <id> <related question>` to change direction. Use `/research fact-check <id> <claim-id> [source URL or correction]` to reopen a finding.
 - Open `/research doc help` for a tabbed guide with command examples for creating, editing, and exporting research documents. Use Tab or the arrow keys to switch tabs and Esc to return. Revisions can be exported as Markdown and PDF, and `/research doc bundle <id>` saves the research ledger and document history as JSON.
 - Use `/research publish <id>` to export a briefing from a paused, stopped, or completed mission. This leaves the mission state as it is. The report ends with pending research areas.
-- On completion, deep research assembles audited findings into a thematic briefing and checks the new prose against its citations. The PDF uses colored evidence labels and linked references. If prose synthesis or review is unavailable, the report includes a labeled evidence digest.
+- Use `/research rebuild <id>` on a completed, stopped, or failed deep run with audited evidence. The worker queues synthesis, audit, and new Markdown and PDF exports using the saved ledger. The previous exports and document revisions remain available.
+- Use `/research -d --action-plan <topic>` for decisions about what to learn or build. It asks for priorities, sequenced projects, and milestones grounded in the evidence.
+- The dashboard’s **Performance** tab shows active step time, scheduled quota waits, model timeouts, skipped routes, and publication audit decisions. Older runs show model attempt timings where available.
+- On completion, deep research assembles audited findings into a thematic briefing and checks the new prose against its citations. The PDF uses colored evidence labels and linked references. A rejected summary is rewritten and checked separately, so accepted body paragraphs can still be published. If the narrative cannot be checked, the report includes a labeled evidence digest.
 - Use `/research diagnose <id>` for retrieval failures, question stop decisions, and per-call timing and provider errors. Set `JARVIS_RESEARCH_TRACE=true` before starting the worker to capture full prompts and responses locally, then use `/research diagnose <id> --trace`.
 
 Research requires a configured free model provider. Configure account-specific model and search limits in `.env` where needed. Report export uses the built-in PDF renderer. For PDF text extraction, JARVIS uses Poppler's `pdftotext` or falls back to PDFKit on macOS through the Swift command-line tools. See the [research plan](docs/research-mode-plan.md).
+
+#### NVIDIA NIM deep research pool
+
+Set `JARVIS_NVIDIA_NIM_ENABLED=true` and `NVIDIA_API_KEY` in `packages/api/.env` with a free NVIDIA Developer Program key. Start a new CLI session and restart an existing research worker to pick up configuration changes. NVIDIA offers the hosted endpoints for research and prototyping. JARVIS sends NIM traffic to NVIDIA Build's Free Endpoints. [NVIDIA Build Free Endpoint catalog](https://build.nvidia.com/models?filters=nimType%3Anim_type_preview)
+
+| Phase | Initial NIM model |
+|---|---|
+| Planning and long passage review fallback | GLM 5.3 Flash |
+| Routine passage review fallback | Nemotron 3.5 Lightning |
+| Citation verification and final prose audit | Nemotron 3.5 Super VL |
+| Briefing synthesis | Mistral Large 4 |
+
+The router can fall back across configured free providers. For verification and prose audit it prefers a different model family when a comparable candidate is available. It validates each answer before the step can use it, and rejection details appear in `/research diagnose <id>`. Use `JARVIS_NVIDIA_NIM_MODELS` to choose comma-separated model IDs from the [supported list](packages/api/src/engine/NvidiaResearchModels.ts), or set it to `all` to include the experimental models.
+
+All NIM models share a SQLite budget for the configured key. The defaults are local ceilings of 5 requests per minute, 100 per day, 24,000 tokens per minute, and 300,000 per day. Use the `JARVIS_NVIDIA_NIM_RPM`, `RPD`, `TPM`, and `TPD` settings to match lower account limits. To cap an individual model, insert its normalized model ID in the variable name, for example `JARVIS_NVIDIA_NIM_Z_AI_GLM_5_3_FLASH_RPM`. NIM reserves 10% of the daily token budget for synthesis and final audit. Unconfirmed timed-out reservations count against the quota and are shown separately. Two consecutive timeouts or rejected model outputs suspend the model for ten minutes, then a single request can test it again. Research calls to NIM have a 45-second deadline. Missing models are suspended for an hour. A `429` backs off through the worker tick scheduler. Configure Groq's separate output ceiling with `JARVIS_GROQ_OTPM`. An authentication or billing error suspends the key across restarts. Configure a fresh free key to restore access.
 
 Remote source PDFs stream to a temporary file. The download limit defaults to 32 MiB and can be set to 1–128 MiB with `JARVIS_RESEARCH_PDF_MAX_MIB`. Web pages use an 8 MiB limit. When a relevant source returns HTTP 403 or exceeds its limit, JARVIS can search for a matching public copy and records the result in the run diagnostics.
 

@@ -13,6 +13,7 @@ export async function diagnoseResearch(store: SQLiteResearchStore, id: string, t
   const state = store.workspace.getState(id);
   const attempts = store.getAttemptDetails(id, traces);
   const usage = store.getUsage(id);
+  const { timings, skips } = store.getPerformance(id);
   const recordedTokens = usage.filter(row => !row.estimated)
     .reduce((total, row) => total + (row.totalTokens ?? (row.inputTokens ?? 0) + (row.outputTokens ?? 0)), 0);
   const seconds = Math.max(0, Math.round((Date.parse(session.updatedAt) - Date.parse(session.createdAt)) / 1000));
@@ -41,9 +42,15 @@ export async function diagnoseResearch(store: SQLiteResearchStore, id: string, t
       ...publicCopies.map(source => `  ${source.alternativeFor} → ${source.id} · ${source.url}`),
       `Claim verdicts: ${counts(state.claims.map(claim => claim.verdict))}`,
       `Citation audits: ${counts(state.claims.map(claim => claim.audit ?? 'pending'))}`,
+      `Audited corroborated findings: ${state.claims.filter(claim => claim.audit === 'checked' && claim.verdict === 'corroborated').length}`,
+      `Reported tokens per audited finding: ${state.claims.some(claim => claim.audit === 'checked')
+        ? Math.round(recordedTokens / state.claims.filter(claim => claim.audit === 'checked').length).toLocaleString() : 'unavailable'}`,
       '', 'Question decisions',
       ...state.questions.flatMap(question => [
-        `- ${question.status} · ${question.tried.length} searches · ${question.question}`,
+        `- ${question.outcome ?? question.status} · ${question.tried.length} searches · ${question.question}`,
+        ...(question.answerEvidence ? [`  Evidence sought: ${question.answerEvidence}`] : []),
+        ...(question.counterEvidence ? [`  Disconfirming test: ${question.counterEvidence}`] : []),
+        ...(question.nextAction ? [`  Next useful action: ${question.nextAction}`] : []),
         ...(question.reason ? [`  ${question.reason}`] : []),
         ...(question.closure ? [`  Stop decision: ${question.closure}`] : []),
         ...(question.recoveryRoutes?.length ? [`  Recovery routes: ${question.recoveryRoutes.join(', ')}`] : []),
@@ -51,6 +58,12 @@ export async function diagnoseResearch(store: SQLiteResearchStore, id: string, t
       ]),
     );
   }
+  if (timings.length) lines.push('', 'Runtime by phase', ...timings.map(row =>
+    `- ${row.phase} · ${(row.elapsedMs / 1000).toFixed(1)}s active · ${row.quotaWaits} waits · ${(row.scheduledWaitMs / 1000).toFixed(1)}s scheduled`));
+  if (skips.length) lines.push('', 'Skipped model routes', ...skips.map(row => `- ${row.route} · ${row.reason} ×${row.count}`));
+  if (state?.proseAudit) lines.push('', 'Publication audit',
+    `${state.proseAudit.accepted} accepted · ${state.proseAudit.rewritten} accepted after rewrite`,
+    ...state.proseAudit.rejected.map(row => `- ${row.id} · ${row.reason}`));
   lines.push('', 'Model attempts');
   for (const attempt of attempts) {
     const duration = attempt.startedAt && attempt.finishedAt

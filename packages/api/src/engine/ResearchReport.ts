@@ -57,16 +57,13 @@ export function renderDeepReport(
     `> ${answered} of ${state.questions.length} questions answered · ${readable.length} readable sources · ${corroborated} audited corroborated findings`, '',
     '## Executive summary', '',
     ...(corroborated ? [] : ['The available evidence supports a preliminary account. No finding has both independent corroboration and a completed citation audit.', '']),
-    ...(briefing ? briefing.summary.flatMap(point => [pointLine(point), ''])
+    ...(briefing?.summary.length ? briefing.summary.flatMap(point => [pointLine(point), ''])
       : selected.length ? selected.map(claim => `- ${claimLine(claim)}`) : ['There are no source-backed findings to summarize yet.']),
     '', '## Findings', '',
   ];
-  if (briefing) {
+  if (briefing?.sections.length) {
     for (const section of briefing.sections) {
       lines.push(`### ${inline(section.heading)}`, '', ...section.points.flatMap(point => [pointLine(point), '']));
-    }
-    if (briefing.implications.length) {
-      lines.push('## What the findings mean', '', ...briefing.implications.flatMap(point => [pointLine(point, true), '']));
     }
   } else {
     if (options.final && findings.length) {
@@ -80,6 +77,9 @@ export function renderDeepReport(
       lines.push(`### ${inline(short)}`, '');
       for (const claim of options.final ? claims.slice(0, 2) : claims) lines.push(claimLine(claim), '');
     }
+  }
+  if (briefing?.implications.length) {
+    lines.push('## What the findings mean', '', ...briefing.implications.flatMap(point => [pointLine(point, true), '']));
   }
   if (!findings.length) lines.push('No substantive findings are ready to report.', '');
   lines.push('## Evidence and sources', '',
@@ -99,12 +99,16 @@ export function renderDeepReport(
   lines.push('', '## Pending research areas', '');
   const unfinished = state.questions.filter(question => question.status !== 'answered');
   for (const question of unfinished) {
-    const status = question.status === 'exhausted' ? 'Unresolved after attempted searches'
+    const status = question.outcome === 'blocked' ? 'Blocked by source access'
+      : question.outcome === 'disputed' ? 'Disputed evidence'
+      : question.outcome === 'partial' ? 'Partially answered'
+      : question.status === 'exhausted' ? 'Unresolved after attempted searches'
       : question.status === 'deferred' ? 'Deferred' : 'Open';
     lines.push(`- **${status}.** ${inline(question.question)}`);
     if (question.reason) lines.push(`  - Evidence gap: ${inline(question.reason)}`);
     if (question.closure) lines.push(`  - ${inline(question.closure)}`);
     if (question.nextQuery) lines.push(`  - Next search: ${inline(question.nextQuery)}`);
+    else if (question.nextAction) lines.push(`  - Next action: ${inline(question.nextAction)}`);
   }
   const unaudited = state.claims.filter(claim => !claim.audit || claim.audit === 'needs-review').length;
   if (unaudited) lines.push(`- Check citation support for ${unaudited} remaining finding${unaudited === 1 ? '' : 's'}.`);

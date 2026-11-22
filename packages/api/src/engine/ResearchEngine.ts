@@ -3,6 +3,7 @@ import { spawn } from 'child_process';
 import { appendFileSync, mkdirSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { ResearchQuotaWait, type SmartRouter } from './SmartRouter.js';
+import { isResearchPhase, type ResearchOutputCheck } from './ResearchModelOutput.js';
 import type { Message } from '@jarvis/shared';
 import type { WebSearchService } from '../services/WebSearchService.js';
 import type { FileService } from '../services/FileService.js';
@@ -100,8 +101,8 @@ export class ResearchEngine extends EventEmitter {
   }
 
   /** Enqueue a new research mission (returns immediately in < 1s) */
-  async startMission(topic: string, depth: ResearchDepth = 'brief'): Promise<ResearchSession> {
-    const session = this.store.createMission(topic, depth);
+  async startMission(topic: string, depth: ResearchDepth = 'brief', actionPlan = false): Promise<ResearchSession> {
+    const session = this.store.createMission(topic, depth, actionPlan);
 
     this.log(`[mission:new] Enqueued session ${session.id}: "${topic}"`);
     this.emit('started', session);
@@ -111,12 +112,21 @@ export class ResearchEngine extends EventEmitter {
     return session;
   }
 
+  rebuildBriefing(sessionId: string): void {
+    this.deep.rebuild(sessionId);
+    this.start();
+  }
+
   async listMissions(limit = 10): Promise<ResearchSession[]> {
     return this.store.listSessions(limit);
   }
 
   getUsage(sessionId: string) {
     return this.store.getUsage(sessionId);
+  }
+
+  getPerformance(sessionId: string) {
+    return this.store.getPerformance(sessionId);
   }
 
   diagnoseMission(sessionId: string, traces = false) {
@@ -341,7 +351,10 @@ export class ResearchEngine extends EventEmitter {
       this.log(`[step:${nextStep.stepNumber}/${session.totalSteps}] Running "${nextStep.title}" (${nextStep.stepType})`);
 
       // 4. Execute atomic step
-      await this.executeStep(session, nextStep);
+      const startedAt = Date.now();
+      const retryAfter = await this.executeStep(session, nextStep);
+      this.store.recordStepTiming(nextStep.id, Date.now() - startedAt, typeof retryAfter === 'number' ? retryAfter : undefined);
+
 
     } catch (err: any) {
       this.log(`[tick:error] ${err?.message || err}`);
@@ -354,7 +367,7 @@ export class ResearchEngine extends EventEmitter {
 
   // ─── Step Execution Matrix ─────────────────────────────────────────────────
 
-  private async executeStep(session: ResearchSession, step: ResearchStep): Promise<void> {
+  private async executeStep(session: ResearchSession, step: ResearchStep): Promise<number | void> {
     try {
       this.ensureCurrent(step);
       switch (step.stepType) {
@@ -383,7 +396,7 @@ export class ResearchEngine extends EventEmitter {
             signal: this.attempt!.controller.signal,
             checkpoint: apply => this.checkpoint(step, apply),
             ensureCurrent: () => this.ensureCurrent(step),
-            ask: messages => this.callFreeLLM(step, messages),
+            ask: (messages, check) => this.callFreeLLM(step, messages, check),
             log: message => this.log(message),
             completed: publication => { this.emit('completed', publication); },
           });
@@ -398,7 +411,7 @@ export class ResearchEngine extends EventEmitter {
         this.store.commitStep(step, this.attempt.token, () => {
           this.store.updateSession(session.id, { retryAt: err.retryAt });
         }, 'pending');
-        return;
+        return err.retryAt;
       }
       this.log(`[step:failed] Step ${step.stepNumber} error: ${err.message}`);
       const failed = this.store.commitStep(step, this.attempt.token, () => {
@@ -633,16 +646,21 @@ Preserve unresolved disagreements and label snippet-based evidence. Cite only su
     this.emit('completed', publication);
   }
 
-  private callFreeLLM(step: ResearchStep, messages: Message[]): Promise<string> {
+  private callFreeLLM(step: ResearchStep, messages: Message[], check?: ResearchOutputCheck): Promise<string> {
     const attempt = this.attempt;
     if (!attempt || !this.store.isCurrent(step, attempt.token)) throw new Error('Research step was superseded');
+    const phase = step.stepType;
+    const previousPhase = phase === 'deep_verify' ? 'deep_review' : phase === 'deep_check_briefing' ? 'deep_synthesize' : undefined;
     return this.router.researchChat(messages, {
       start: (providerId, modelId, retry, prompt) => {
         this.ensureCurrent(step);
         return this.store.startModelAttempt(step, providerId, modelId, retry, prompt);
       },
+      skip: (providerId, modelId, reason) => this.store.recordRouteSkip(step.id, `${providerId}/${modelId}`, reason),
       finish: (id, outcome, usage, estimated, details) => this.store.finishModelAttempt(id, outcome, usage, estimated, details),
-    }, attempt.controller.signal);
+    }, attempt.controller.signal, isResearchPhase(phase) ? {
+      phase, check, priorModelId: previousPhase && this.store.lastSuccessfulModel(step.sessionId, previousPhase),
+    } : undefined);
   }
 
   private captureToGBrain(topic: string, content: string): void {

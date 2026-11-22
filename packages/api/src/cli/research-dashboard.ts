@@ -5,7 +5,7 @@ import type { ResearchSession, ResearchUsage } from '../stores/SQLiteResearchSto
 import type { DeepResearchState, ResearchDocument } from '../stores/ResearchWorkspace.js';
 import { c, canUseTerminalView } from './terminal-ui.js';
 
-const tabs = ['Overview', 'Activity', 'Evidence & Reports', 'Usage', 'Controls'] as const;
+const tabs = ['Overview', 'Activity', 'Evidence & Reports', 'Usage', 'Performance', 'Controls'] as const;
 type Tab = typeof tabs[number];
 type Status = Awaited<ReturnType<ResearchEngine['getStatus']>>;
 
@@ -27,10 +27,11 @@ export function researchUsageSummary(attempts: ResearchUsage[]): string[] {
   const display = (items: ResearchUsage[]) => items.some(attempt => tokenTotal(attempt) !== undefined)
     ? tokens(items).toLocaleString() : 'unavailable';
   const count = (outcome: ResearchUsage['outcome']) => attempts.filter(attempt => attempt.outcome === outcome).length;
+  const rejected = count('empty_response') + count('reasoning_only') + count('truncated') + count('invalid_json') + count('invalid_schema');
 
   return [
     attempts.length ? `LLM calls dispatched: ${attempts.length} (${attempts.filter(attempt => attempt.retry).length} retries)` : 'LLM calls recorded: 0',
-    `Succeeded ${count('succeeded')} · failed ${count('failed')} · rate-limited ${count('rate_limited')} · aborted ${count('aborted')} · in flight ${count('in_flight')}`,
+    `Succeeded ${count('succeeded')} · rejected output ${rejected} · failed ${count('failed')} · rate-limited ${count('rate_limited')} · aborted ${count('aborted')} · in flight ${count('in_flight')}`,
     `Reported tokens: ${display(reported)} total · ${split('inputTokens')} input · ${split('outputTokens')} output`,
     `Estimated tokens: ${display(estimated)} · total unavailable for ${attempts.filter(attempt => tokenTotal(attempt) === undefined).length} calls`,
   ];
@@ -53,6 +54,34 @@ function usageGroups(attempts: ResearchUsage[], groupBy: (attempt: ResearchUsage
     const summary = researchUsageSummary(group);
     return [label, ...summary.map(line => `  ${line}`)];
   });
+}
+
+function performanceLines(engine: ResearchEngine, id: string, usage: ResearchUsage[], state?: DeepResearchState): string[] {
+  const { attempts, timings, skips } = engine.getPerformance(id);
+  const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+  const models = new Map<string, { duration: number; timeouts: number }>();
+  for (const attempt of attempts) {
+    const model = `${attempt.provider}/${attempt.model}`;
+    const stats = models.get(model) ?? { duration: 0, timeouts: 0 };
+    if (attempt.startedAt && attempt.finishedAt) stats.duration += Date.parse(attempt.finishedAt) - Date.parse(attempt.startedAt);
+    if (attempt.error?.includes('timed out') || (attempt.error === 'Request was aborted.' && attempt.outcome === 'failed')) stats.timeouts++;
+    models.set(model, stats);
+  }
+  return [
+    'Active step time and scheduled quota waits',
+    ...timings.map(row => `${row.phase} · ${seconds(row.elapsedMs)} active · ${row.quotaWaits} waits · ${seconds(row.scheduledWaitMs)} scheduled`),
+    ...(!timings.length ? ['Step timings were not recorded for this run.'] : []),
+    '', 'Model wall time and timeouts',
+    ...[...models].sort(([, a], [, b]) => b.duration - a.duration).map(([id, row]) => `${id} · ${seconds(row.duration)} · ${row.timeouts} timeouts`),
+    '', 'Accepted responses and tokens by model and phase',
+    ...usageGroups(usage, row => `${row.providerId}/${row.modelId} · ${row.phase}`),
+    '', 'Skipped routes',
+    ...skips.map(row => `${row.route} · ${row.reason} ×${row.count}`),
+    ...(!skips.length ? ['No route skips recorded.'] : []),
+    ...(state?.proseAudit ? ['', 'Publication audit',
+      `${state.proseAudit.accepted} accepted · ${state.proseAudit.rewritten} accepted after rewrite`,
+      ...state.proseAudit.rejected.map(item => `${item.id} · ${item.reason}`)] : []),
+  ];
 }
 
 function formatTime(iso: string | number): string {
@@ -82,6 +111,8 @@ function overview(status: Status, usage: ResearchUsage[], state?: DeepResearchSt
       `Disputed or under review: ${state.claims.filter(claim => claim.verdict === 'disputed' || claim.verdict === 'under-review').length}`,
       ...state.questions.filter(question => question.status === 'open').slice(0, 5)
         .map(question => `  ${question.id} · ${question.lens} · ${question.question}`),
+      ...state.questions.filter(question => question.nextAction).slice(0, 2)
+        .map(question => `Next useful action: ${question.nextAction}`),
       ...(state.stopReason ? [state.stopReason] : []),
     ] : []),
     `Last checkpoint: ${checkpoint ? formatTime(checkpoint) : 'None yet'}`,
@@ -105,6 +136,7 @@ export async function printResearchDashboard(engine: ResearchEngine, id?: string
   console.log(`/research status ${mission.id}  /research report ${mission.id}`);
   console.log(`/research pause ${mission.id}  /research resume ${mission.id}  /research stop ${mission.id}`);
   console.log(`/research publish ${mission.id}  /research diagnose ${mission.id}`);
+  if (mission.depth === 'deep') console.log(`/research rebuild ${mission.id}`);
 }
 
 export async function showResearchDashboard(engine: ResearchEngine, id?: string): Promise<void> {
@@ -203,14 +235,16 @@ export async function showResearchDashboard(engine: ResearchEngine, id?: string)
           ...usageGroups(usage, row => `${row.providerId}/${row.modelId}`), '', 'By phase',
           ...usageGroups(usage, row => row.phase.replaceAll('_', ' ')), '', 'Shared free-provider quota');
         for (const provider of engine.getProviderQuota()) {
-          body.push(`${provider.id}: ${provider.requestsToday}/${provider.limitRPD} requests · ${provider.tokensToday}/${provider.limitTokensPerDay} token quota units · ${provider.status.replaceAll('_', ' ')}`);
+          body.push(`${provider.id}: ${provider.requestsToday}/${provider.limitRPD} requests · ${provider.tokensToday}/${provider.limitTokensPerDay} token quota units (${provider.unconfirmedTokensToday} unconfirmed) · ${provider.status.replaceAll('_', ' ')}`);
         }
+      } else if (tab === 'Performance') {
+        body.push(...performanceLines(engine, session.id, usage, research));
       } else {
         body.push(...controls.map((control, index) =>
           `${index === controlIndex ? '>' : ' '} ${control.label}${control.enabled.includes(session.status) ? '' : ' (unavailable)'}`));
         if (confirmStop) body.push('', `Stop ${session.id} and publish an interim briefing? [y/N]`);
         if (session.depth === 'deep' && !confirmStop) {
-          body.push('', `/research steer ${session.id} <instruction>`, `/research fact-check ${session.id} <claim-id>`);
+          body.push('', `/research rebuild ${session.id}`, `/research steer ${session.id} <instruction>`, `/research fact-check ${session.id} <claim-id>`);
         }
       }
 

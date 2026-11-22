@@ -4,13 +4,20 @@ export function briefingEvidence(state: DeepResearchState) {
   const sources = new Map(state.sources.filter(source => !source.error && source.passages.length).map(source => [source.id, source]));
   const usable = state.claims.filter(claim => claim.audit === 'checked' && claim.verdict !== 'insufficient' &&
     !claim.supersededBy && claim.evidence.some(link => sources.has(link.sourceId)));
+  const priority = new Map(state.questions.map(question => [question.id, question.priority + (question.lens === 'tangent' ? 0 : 5)]));
+  const score = (claim: typeof usable[number]) => (claim.verdict === 'corroborated' ? 100 : claim.verdict === 'disputed' ? 30 : 0)
+    + (priority.get(claim.questionId) ?? 0)
+    + Math.min(5, new Set(claim.evidence.map(link => sources.get(link.sourceId)?.family).filter(Boolean)).size);
+  usable.sort((a, b) => score(b) - score(a));
   const grouped = new Map<string, typeof usable>();
   for (const claim of usable) {
     const group = grouped.get(claim.questionId) ?? [];
     group.push(claim);
     grouped.set(claim.questionId, group);
   }
-  return [...grouped.values()].flatMap(group => group.slice(0, 4)).slice(0, 20).map(claim => ({
+  const first = [...grouped.values()].map(group => group[0]);
+  const selected = new Set(first);
+  return [...first, ...usable.filter(claim => !selected.has(claim))].slice(0, 20).map(claim => ({
     id: claim.id, text: claim.text, verdict: claim.verdict,
     references: claim.evidence.flatMap(link => {
       const source = sources.get(link.sourceId);
@@ -19,7 +26,7 @@ export function briefingEvidence(state: DeepResearchState) {
   }));
 }
 
-export function checkBriefingDraft(value: Record<string, unknown>, evidence: ReturnType<typeof briefingEvidence>): ResearchBriefing | undefined {
+export function checkBriefingDraft(value: Record<string, unknown>, evidence: ReturnType<typeof briefingEvidence>, summaryOnly = false): ResearchBriefing | undefined {
   const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim().replace(/[.!?]+$/, '');
   const allowedIds = new Set(evidence.map(claim => claim.id));
   const ledgerText = new Set(evidence.flatMap(claim => [claim.text, ...claim.references.map(reference => reference.quote)]).map(normalize));
@@ -49,7 +56,7 @@ export function checkBriefingDraft(value: Record<string, unknown>, evidence: Ret
     const rows = points(section?.points, 3);
     return heading && rows.length ? [{ heading, points: rows }] : [];
   });
-  return summary.length && sections.length ? { summary, sections, implications: points(value.implications, 3) } : undefined;
+  return summary.length && (summaryOnly || sections.length) ? { summary, sections, implications: summaryOnly ? [] : points(value.implications, 3) } : undefined;
 }
 
 export function briefingReview(briefing: ResearchBriefing, accepted: Set<string>): ResearchBriefing | undefined {
@@ -59,5 +66,5 @@ export function briefingReview(briefing: ResearchBriefing, accepted: Set<string>
     return points.length ? [{ ...section, points }] : [];
   });
   const implications = briefing.implications.filter((_, index) => accepted.has(`implication.${index}`));
-  return summary.length && sections.length ? { summary, sections, implications } : undefined;
+  return summary.length || sections.length || implications.length ? { summary, sections, implications } : undefined;
 }

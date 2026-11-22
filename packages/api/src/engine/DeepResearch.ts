@@ -1,5 +1,8 @@
 import { renderDeepReport } from './ResearchReport.js';
+import { passageFingerprint, retrieveResearchPassages } from './ResearchRetrieval.js';
 import { briefingEvidence, briefingReview, checkBriefingDraft } from './ResearchSynthesis.js';
+import { ResearchQuotaWait } from './SmartRouter.js';
+import type { ResearchOutputCheck } from './ResearchModelOutput.js';
 import { randomUUID } from 'node:crypto';
 import type { Message } from '@jarvis/shared';
 import { canonicalResearchUrl, researchPdfLimitMiB, ResearchSourceReadError, type ResearchSourceReader } from '../services/ResearchSourceReader.js';
@@ -14,7 +17,7 @@ interface StepContext {
   signal: AbortSignal;
   checkpoint: (apply: () => void) => boolean;
   ensureCurrent: () => void;
-  ask: (messages: Message[]) => Promise<string>;
+  ask: (messages: Message[], check?: ResearchOutputCheck) => Promise<string>;
   log: (message: string) => void;
   completed: (session: ResearchSession) => void;
 }
@@ -26,6 +29,11 @@ const words = (value: string) => new Set((value.toLowerCase().match(/[\p{L}\p{N}
 function copyTitle(value: string): string {
   if (/^https?:\/\//i.test(value)) return '';
   return text(value.replace(/^(?:\(PDF\)|PDF\s*[-:]?)\s+/i, '').split(/\s+[|–—]\s+/)[0], 175);
+}
+
+function isIndexPage(url: string): boolean {
+  const path = new URL(url).pathname;
+  return path === '/' || /^\/(?:list|search|browse|topics?|category)(?:\/|$)/i.test(path);
 }
 
 function researchDoi(url: string): string | undefined {
@@ -90,11 +98,15 @@ export function applyResearchInstruction(state: DeepResearchState, kind: Researc
     (question.question.toLowerCase() === subject.toLowerCase() && kind !== 'fact-check'));
   const question = existing ?? makeQuestion(kind === 'explore' ? 'tangent' : 'depth', target?.text ?? subject, `User requested ${kind}`, 20);
   question.status = 'open';
+  question.outcome = undefined;
+  question.closure = undefined;
+  question.nextAction = undefined;
   question.priority = 20 + state.instructions.length;
   question.noProgress = 0;
   question.tried = [];
   question.recoveryRoutes = [];
   question.publicCopyAttempts = [];
+  question.reviewFingerprint = undefined;
   question.reason = undefined;
   const suppliedUrl = /https?:\/\/[^\s<>]+/.exec(subject)?.[0];
   question.nextQuery = suppliedUrl || text(target ? `${target.text} independent original evidence`
@@ -111,6 +123,9 @@ export function applyResearchInstruction(state: DeepResearchState, kind: Researc
   state.instructions.push({ kind, text: subject, questionId: question.id, submittedAt: new Date().toISOString() });
   state.stopReason = undefined;
   state.synthesis = undefined;
+  state.summaryRepair = undefined;
+  state.proseAudit = undefined;
+  state.rebuilding = undefined;
   return question;
 }
 
@@ -149,6 +164,18 @@ export class DeepResearch {
     });
   }
 
+  rebuild(id: string): void {
+    this.store.steerDeepMission(id, true, session => {
+      const state = this.store.workspace.getState(id);
+      if (!state || !briefingEvidence(state).length) throw new Error('This mission has no audited evidence to rebuild from');
+      state.rebuilding = true;
+      state.synthesis = undefined;
+      state.summaryRepair = undefined;
+      state.proseAudit = undefined;
+      this.next(session, state);
+    });
+  }
+
   async run(session: ResearchSession, step: ResearchStep, context: StepContext): Promise<void> {
     const state = this.store.workspace.getState(session.id) ?? emptyState();
     switch (step.stepType) {
@@ -166,8 +193,8 @@ export class DeepResearch {
 
   private async plan(session: ResearchSession, state: DeepResearchState, context: StepContext): Promise<void> {
     const result = parseObject(await context.ask(modelPrompt(
-      'Map the topic into focused questions, each answerable by a specific record or comparison. Avoid compound questions. Include breadth, depth, and a relevant tangent where it could affect the answer. Use a concise initial query naming the entity, event or date and the type of record to find. Schema: {"questions":[{"lens":"breadth|depth|tangent","question":"...","rationale":"why it matters and what evidence would help","query":"initial search"}]}. Propose four to six questions.',
-      { topic: session.topic, asOf: new Date().toISOString().slice(0, 10), instructions: state.instructions },
+      'Map the topic into focused questions, each answerable by a specific record or comparison. Avoid compound questions. Include breadth, depth, and a relevant tangent where it could affect the answer. Use a concise initial query naming the entity, event or date and the type of record to find. Prioritize decisions needed to answer the user directly. Treat tangents as useful only if their evidence could change the answer. Schema: {"questions":[{"lens":"breadth|depth|tangent","question":"...","rationale":"why it matters","answerEvidence":"record or comparison that would settle it","counterEvidence":"what would challenge the leading explanation","query":"initial search"}]}. Propose four to six questions.',
+      { topic: session.topic, deliverable: state.actionPlan ? 'An evidence-grounded action plan with priorities, practical projects and measurable milestones' : 'A direct answer to the user topic', asOf: new Date().toISOString().slice(0, 10), instructions: state.instructions },
     )));
     const questions = records(result.questions).slice(0, 6);
     for (const candidate of questions) {
@@ -177,6 +204,8 @@ export class DeepResearch {
       if (!question || !rationale || (lens !== 'breadth' && lens !== 'depth' && lens !== 'tangent')) continue;
       if (state.questions.some(other => other.question === question || similarity(other.question, question) >= 0.7)) continue;
       const branch = makeQuestion(lens, question, rationale, lens === 'tangent' ? 3 : 6);
+      branch.answerEvidence = text(candidate.answerEvidence) || rationale;
+      branch.counterEvidence = text(candidate.counterEvidence) || 'Seek an independent record that challenges the leading explanation.';
       branch.nextQuery = text(candidate.query, 360) || undefined;
       state.questions.push(branch);
     }
@@ -223,6 +252,15 @@ export class DeepResearch {
         opens.push({ title: text(result.title, 250), url });
       }
     }
+    const blockedHosts = new Map<string, number>();
+    for (const source of state.sources.filter(item => item.failure === 'forbidden')) {
+      const host = new URL(source.requestedUrl ?? source.url).hostname;
+      blockedHosts.set(host, (blockedHosts.get(host) ?? 0) + 1);
+    }
+    const scope = words(`${session.topic} ${question.question}`);
+    const sourceRank = (hit: typeof opens[number]) => [...words(hit.title)].filter(word => scope.has(word)).length
+      - 2 * Math.min(3, blockedHosts.get(new URL(hit.url).hostname) ?? 0);
+    if (!seed) opens.sort((a, b) => sourceRank(b) - sourceRank(a));
     const hosts = new Set((question.sourceIds ?? []).flatMap(id => {
       const source = state.sources.find(item => item.id === id && !item.error);
       return source ? [source.family] : [];
@@ -243,7 +281,8 @@ export class DeepResearch {
         questionId: question.id, results: results.length, openedNext: Math.min(3, ranked.length),
         route: alternateProvider ? 'public search fallback' : 'configured search',
       } });
-      for (const hit of ranked.slice(0, 3)) this.store.enqueueStep(session.id, 'deep_open', `Read original · ${hit.title || hit.url}`, { ...hit, questionId: question.id });
+      const batch = ranked.slice(0, 3);
+      if (batch.length) this.store.enqueueStep(session.id, 'deep_open', 'Read original source batch', { batch, questionId: question.id });
       this.store.enqueueStep(session.id, 'deep_review', `Review evidence · ${question.question}`, {
         questionId: question.id, alternatives: ranked.slice(3, 6), beforeHosts: [...hosts],
       });
@@ -256,12 +295,35 @@ export class DeepResearch {
 
   private async openSource(session: ResearchSession, step: ResearchStep, state: DeepResearchState, context: StepContext): Promise<void> {
     const question = this.branch(state, step);
-    const { url, title, alternativeFor } = step.evidence as { url: string; title: string; alternativeFor?: string };
+    type Hit = { url: string; title: string; alternativeFor?: string };
+    const hits: Hit[] = step.evidence.batch ?? [step.evidence];
+    const downloaded: ResearchSource[] = [];
+    const pending = [...hits];
+    while (pending.length) {
+      const first = pending.shift()!;
+      const host = new URL(first.url).hostname;
+      const peer = pending.findIndex(hit => new URL(hit.url).hostname !== host);
+      const batch = peer >= 0 ? [first, pending.splice(peer, 1)[0]] : [first];
+      const results = await Promise.all(batch.map(async ({ url, title, alternativeFor }) => {
     const original = state.sources.find(item => item.id === alternativeFor);
     let source: ResearchSource;
     try {
-      source = { ...await this.reader.open(url, title, context.signal), id: identifier('src'), requestedUrl: url, alternativeFor };
-      if (original) source.family = original.family.toLowerCase().replace(/^(www\.|m\.)/, '');
+      const reusable = question.claimId ? undefined : this.store.workspace.cachedSource(url);
+      const downloaded = reusable ?? await this.reader.open(url, title, context.signal);
+      source = { ...downloaded, id: identifier('src'), requestedUrl: url, alternativeFor };
+      if (original) {
+        const originalDoi = original.originId ?? researchDoi(original.url);
+        const copyDoi = source.originId ?? researchDoi(source.url);
+        const doi = (value?: string) => value?.replace(/^doi:/, '');
+        const originalTitle = copyTitle(original.documentTitle || original.title);
+        const actualTitle = copyTitle(source.documentTitle ?? '');
+        if (isIndexPage(source.url) || (originalDoi && copyDoi && doi(originalDoi) !== doi(copyDoi)) ||
+          (!(originalDoi && copyDoi) && words(originalTitle).size >= 4 && actualTitle && similarity(originalTitle, actualTitle) < 0.5)) {
+          throw new Error('Public copy could not be matched to the original work');
+        }
+        source.family = original.family.toLowerCase().replace(/^(www\.|m\.)/, '');
+        source.originId = original.originId ?? source.originId;
+      }
     } catch (error) {
       context.signal.throwIfAborted();
       source = {
@@ -271,13 +333,25 @@ export class DeepResearch {
         retrievedAt: new Date().toISOString(), error: text(error instanceof Error ? error.message : String(error), 240),
       };
     }
-    const prior = state.sources.find(item => item.url === source.url && item.hash === source.hash && item.error === source.error);
-    if (!prior) state.sources.push(source);
-    this.linkSource(question, prior?.id ?? source.id);
+    return source;
+      }));
+      downloaded.push(...results);
+    }
+    context.ensureCurrent();
     context.checkpoint(() => {
+      for (const source of downloaded) {
+        const prior = state.sources.find(item => item.url === source.url && item.hash === source.hash && item.error === source.error);
+        if (!prior) state.sources.push(source);
+        this.linkSource(question, prior?.id ?? source.id);
+        this.store.workspace.cacheSource(source);
+      }
       this.save(session, state);
-      this.store.updateStep(step.id, { evidence: { questionId: question.id, sourceId: prior?.id ?? source.id,
-        passages: source.passages.length, error: source.error, failure: source.failure, alternativeFor } });
+      this.store.updateStep(step.id, { evidence: {
+        questionId: question.id, sources: downloaded.map(source => ({
+          sourceId: source.id, url: source.url, passages: source.passages.length, error: source.error,
+          failure: source.failure, alternativeFor: source.alternativeFor,
+        })),
+      } });
     });
   }
 
@@ -305,6 +379,7 @@ export class DeepResearch {
       try { url = canonicalResearchUrl(result.url); } catch { continue; }
       if (state.sources.some(item => item.url === url || item.requestedUrl === url)) continue;
       if (copyRecovery(source) === 'forbidden' && new URL(url).hostname.replace(/^(www\.|m\.)/, '') === originalHost) continue;
+      if (isIndexPage(url)) continue;
       const candidateTitle = copyTitle(result.title);
       if (!(doi && researchDoi(url) === doi) &&
         (!title || (candidateTitle.toLowerCase() !== title.toLowerCase() && similarity(candidateTitle, title) < 0.65))) continue;
@@ -355,15 +430,13 @@ export class DeepResearch {
         return;
       }
     }
-    const terms = words(question.question);
-    const relevance = (value: string) => [...words(value)].filter(word => terms.has(word)).length;
-    const cards = sources.slice(-8).flatMap(source => [...source.passages]
-      .sort((a, b) => relevance(b.text) - relevance(a.text)).slice(0, 2)
-      .map(passage => ({ ...passage, text: passage.text.slice(0, 1200), sourceId: source.id, family: source.family })));
+    const cards = retrieveResearchPassages(state, question);
+    const fingerprint = passageFingerprint(cards);
+    const unchanged = question.reviewFingerprint === fingerprint;
     const target = state.claims.find(claim => claim.id === question.claimId);
     const prior = state.claims.filter(claim => claim.questionId === question.id);
-    const result = cards.length ? parseObject(await context.ask(modelPrompt(
-      'Review original passages and extract only claims directly supported or contradicted. Use the same claimId when revising a claim. Check definitions, units and dates. Quote an exact substring with its sourceId and locator. Prefer independent primary evidence. Schema: {"claims":[{"claimId":"optional existing claim ID","text":"factual claim","evidence":[{"sourceId":"...","locator":"...","quote":"verbatim substring","relation":"supports|contradicts|qualifies"}]}],"answered":false,"nextQuery":"distinct original-source or counterevidence search","reason":"brief evidence assessment","tangentOutOfScope":false,"tangent":{"question":"...","rationale":"concrete connection to the original topic","sourceId":"source that revealed the connection"}}. Mark tangentOutOfScope only when pursuing this tangent would have little bearing on the original topic and explain why. For a correction, provide evidence bearing on both the original and revised wording in separate claims.',
+    const result = cards.length && !unchanged ? parseObject(await context.ask(modelPrompt(
+      'Review original passages and extract only claims directly supported or contradicted. Use the same claimId when revising a claim. Check definitions, units and dates. Return up to three high-value claims per review. Use short exact quotations with their sourceId and locator. Prefer independent primary evidence. Verify the entity or subject actually matches the question, especially when names overlap. Mark answered only when all material parts are covered and leave nextQuery empty in that case. Schema: {"claims":[{"claimId":"optional existing claim ID","text":"factual claim","evidence":[{"sourceId":"...","locator":"...","quote":"verbatim substring","relation":"supports|contradicts|qualifies"}]}],"answered":false,"nextQuery":"distinct original-source or counterevidence search","reason":"brief evidence assessment","tangentOutOfScope":false,"tangent":{"question":"...","rationale":"concrete connection to the original topic","sourceId":"source that revealed the connection"}}. Mark tangentOutOfScope only when pursuing this tangent would have little bearing on the original topic and explain why. For a correction, provide evidence bearing on both the original and revised wording in separate claims.',
       { topic: session.topic, question, existing: [...prior, ...(target ? [target] : [])].map(({ id, text, verdict }) => ({ id, text, verdict })),
         instructions: state.instructions.filter(instruction => instruction.questionId === question.id), passages: cards },
     ))) : {};
@@ -375,26 +448,43 @@ export class DeepResearch {
     const verified = branchClaims.some(claim => claim.verdict === 'corroborated');
     const disputed = branchClaims.some(claim => claim.verdict === 'disputed' || claim.verdict === 'under-review');
     question.noProgress = material ? 0 : (question.noProgress ?? 0) + 1;
-    question.reason = text(result.reason) || (cards.length ? 'Available passages did not resolve the question' : 'No readable original sources were available');
-    if (result.answered === true && verified && !disputed) question.status = 'answered';
+    question.reason = text(result.reason) || (unchanged ? 'No new relevant passages. Reused the previous evidence review.'
+      : cards.length ? 'Available passages did not resolve the question' : 'No readable original sources were available');
+    question.reviewFingerprint = fingerprint;
+    if (result.answered === true && verified && !disputed && !text(result.nextQuery, 360)) {
+      question.status = 'answered';
+      question.nextQuery = undefined;
+      question.closure = undefined;
+    }
     else if (result.tangentOutOfScope === true && text(result.reason) && question.lens === 'tangent' && question.priority < 20) {
       question.status = 'deferred';
     }
     else {
       const normal = question.noProgress < 2 ? this.alternative(question, text(result.nextQuery, 360), session.topic) : undefined;
       question.nextQuery = normal ?? this.recoveryQuery(question, branchClaims);
+      const uncertain = branchClaims.find(claim => claim.verdict === 'single-source' || claim.verdict === 'disputed');
+      const claimQuery = uncertain && text(uncertain.text.split(/\s+/).slice(0, 16).join(' ') + ' independent original record contrary evidence', 360);
+      if (claimQuery && !question.tried.includes(claimQuery) && !question.claimId) question.nextQuery = claimQuery;
       if (!question.nextQuery) {
         question.status = 'exhausted';
         question.closure = 'No usable follow-up remained after trying distinct evidence routes.';
         if (target?.verdict === 'under-review') target.verdict = 'insufficient';
       }
     }
+    question.outcome = question.status === 'answered' ? 'answered'
+      : question.status === 'deferred' ? 'deferred'
+      : disputed ? 'disputed'
+      : question.status === 'exhausted' && !sources.length ? 'blocked'
+      : question.status === 'exhausted' && branchClaims.some(claim => claim.audit === 'checked') ? 'partial'
+      : question.status === 'exhausted' ? 'exhausted' : undefined;
+    question.nextAction = question.nextQuery ?? (question.outcome === 'blocked'
+      ? 'Provide an accessible original source or reopen after access is restored.' : undefined);
     const tangent = records([result.tangent])[0];
     if (material && question.lens !== 'tangent' && tangent) {
       const proposed = text(tangent.question);
       const rationale = text(tangent.rationale);
       const seed = sources.find(source => source.id === tangent.sourceId);
-      if (proposed && rationale && seed && !state.questions.some(branch =>
+      if (proposed && rationale && seed && words(proposed).size >= 3 && !state.questions.some(branch =>
         branch.question === proposed || similarity(branch.question, proposed) >= 0.55 || branch.leadSourceId === seed.id)) {
         const lead = makeQuestion('tangent', proposed, rationale, 3);
         lead.leadSourceId = seed.id;
@@ -405,7 +495,11 @@ export class DeepResearch {
     context.checkpoint(() => {
       this.store.updateStep(step.id, { evidence: { questionId: question.id, material, reason: question.reason, result: question.status } });
       if (material) this.updateBriefing(session, state, renderDeepReport(session.topic, state));
-      this.next(session, state);
+      const audit = material ? branchClaims.filter(claim => !claim.audit && claim.evidence.length).slice(0, 3) : [];
+      if (audit.length) {
+        this.save(session, state);
+        this.store.enqueueStep(session.id, 'deep_verify', 'Check newly collected claims before further discovery', { claimIds: audit.map(claim => claim.id) });
+      } else this.next(session, state);
     });
   }
 
@@ -415,7 +509,7 @@ export class DeepResearch {
     const target = phrase(question.question);
     const routes = [
       ...(single ? [{ id: 'corroboration', query: `${phrase(single.text)} independent documentation contrary evidence` }] : []),
-      { id: 'official', query: `${target} official record archives data` },
+      { id: 'official', query: `${target} primary documentation or institutional evidence` },
       { id: 'literature', query: `${target} open access research original study` },
       { id: 'alternate', query: `${target} archival chronology independent evidence` },
     ];
@@ -477,12 +571,14 @@ export class DeepResearch {
   }
 
   private families(state: DeepResearchState, evidence: ResearchClaim['evidence']): number {
-    const distinct: { family: string; hash?: string; quote: string }[] = [];
+    const distinct: { family: string; hash?: string; originId?: string; title: string; quote: string }[] = [];
     for (const link of evidence.filter(link => link.relation === 'supports')) {
       const source = state.sources.find(item => item.id === link.sourceId);
       if (!source || distinct.some(item => item.family === source.family ||
-        (source.hash && item.hash === source.hash) || similarity(item.quote, link.quote) >= 0.72)) continue;
-      distinct.push({ family: source.family, hash: source.hash, quote: link.quote });
+        (source.originId && item.originId === source.originId) ||
+        (source.hash && item.hash === source.hash) ||
+        (words(source.documentTitle || source.title).size >= 4 && similarity(item.title, source.documentTitle || source.title) >= 0.8) || similarity(item.quote, link.quote) >= 0.72)) continue;
+      distinct.push({ family: source.family, hash: source.hash, originId: source.originId, title: source.documentTitle || source.title, quote: link.quote });
     }
     return distinct.length;
   }
@@ -493,19 +589,27 @@ export class DeepResearch {
   }
 
   private next(session: ResearchSession, state: DeepResearchState): void {
-    const rank = (question: ResearchQuestion) => question.priority - question.tried.length * 3;
+    const rank = (question: ResearchQuestion) => question.priority - question.tried.length * 3
+      - (question.lens === 'tangent' && question.priority < 20 ? 3 : 0);
     const open = state.questions.filter(question => question.status === 'open').sort((a, b) => rank(b) - rank(a));
-    const question = open[0];
+    const question = state.rebuilding ? undefined : open[0];
+    for (const branch of state.questions) {
+      if (branch.status === 'answered') branch.outcome = 'answered';
+      else if (branch.status === 'deferred') branch.outcome = 'deferred';
+      else if (branch.status === 'open') branch.outcome = undefined;
+    }
     this.save(session, state);
     if (question) {
       this.store.enqueueStep(session.id, 'deep_search', `Investigate ${question.lens} · ${question.question}`,
         { questionId: question.id }, question.nextQuery ?? question.question);
-    } else if (!state.planned) {
+    } else if (!state.planned && !state.rebuilding) {
       this.store.enqueueStep(session.id, 'deep_plan', 'Map the remaining topic and apply user direction');
     } else {
-      const pending = state.claims.filter(claim => !claim.audit && claim.evidence.length).slice(0, 6).map(claim => claim.id);
+      const pending = (state.rebuilding ? [] : state.claims).filter(claim => !claim.audit && claim.evidence.length).slice(0, 3).map(claim => claim.id);
       if (pending.length) this.store.enqueueStep(session.id, 'deep_verify', 'Audit claim wording and source citations', { claimIds: pending });
-      else if (!state.synthesis && briefingEvidence(state).length) {
+      else if (state.summaryRepair && state.synthesis?.status !== 'draft') {
+        this.store.enqueueStep(session.id, 'deep_synthesize', 'Rewrite rejected executive summary');
+      } else if (!state.synthesis && briefingEvidence(state).length) {
         this.store.enqueueStep(session.id, 'deep_synthesize', 'Write a briefing from the audited evidence');
       } else if (state.synthesis?.status === 'draft') {
         this.store.enqueueStep(session.id, 'deep_check_briefing', 'Check the briefing against the audited evidence');
@@ -516,20 +620,29 @@ export class DeepResearch {
 
   private async synthesize(session: ResearchSession, step: ResearchStep, state: DeepResearchState, context: StepContext): Promise<void> {
     const evidence = briefingEvidence(state);
+    const repair = state.summaryRepair;
     let briefing: ResearchBriefing | undefined;
     let reason = 'The writer returned no usable cited narrative.';
     try {
       const result = parseObject(await context.ask(modelPrompt(
+        repair ? 'Rewrite only the executive summary from the strongest evidence. Address the recorded audit rejections, keep each point narrow, and cite claim IDs. Return {"summary":[{"text":"...","claimIds":["claim_id"]}],"sections":[],"implications":[]}.' :
+        (state.actionPlan ? 'Structure the briefing as an action plan: starting focus, adjacent skills, sequenced projects, observable milestones, and trade-offs. Label recommendations as interpretations tied to evidence. ' : '') +
         'Write a coherent research briefing for a reader who has not seen the evidence ledger. Answer the topic directly and organize the findings by theme or period. Synthesize related findings into connected paragraphs with descriptive headings. Distinguish reported views, dated evidence, and interpretation. Preserve uncertainty, dates, scope, and disagreements. Only use supplied claims. Never invent facts, citations, or links. Cite claim IDs for every paragraph. Do not copy quotations or reprint the ledger. Provide up to three short summary points, up to five sections, and implications only when the evidence supports them. Schema: {"summary":[{"text":"...","claimIds":["claim_id"]}],"sections":[{"heading":"...","points":[{"text":"...","claimIds":["claim_id"]}]}],"implications":[{"text":"...","claimIds":["claim_id"]}]}',
-        { topic: session.topic, evidence, gaps: state.questions.filter(question => question.status !== 'answered')
+        { topic: session.topic, evidence, rejected: repair ? state.proseAudit?.rejected.filter(item => item.id.startsWith('summary.')) : undefined, gaps: state.questions.filter(question => question.status !== 'answered')
           .map(question => question.question) },
-      )));
-      briefing = checkBriefingDraft(result, evidence);
-    } catch {
+      ), output => {
+        if (!checkBriefingDraft(output, evidence, Boolean(repair))) throw new Error('No usable cited narrative');
+      }));
+      briefing = checkBriefingDraft(result, evidence, Boolean(repair));
+    } catch (error) {
+      if (error instanceof ResearchQuotaWait) throw error;
       context.ensureCurrent();
       reason = 'The synthesis call was unavailable under the current provider limits.';
     }
-    state.synthesis = briefing ? { status: 'draft', briefing } : { status: 'unavailable', reason };
+    if (repair && !briefing) {
+      state.summaryRepair = undefined;
+      state.synthesis = { status: 'ready', briefing: repair };
+    } else state.synthesis = briefing ? { status: 'draft', briefing } : { status: 'unavailable', reason };
     context.checkpoint(() => {
       this.store.updateStep(step.id, { evidence: { reason: briefing ? 'Drafted a thematic briefing with claim-linked paragraphs.' : reason } });
       this.next(session, state);
@@ -548,18 +661,36 @@ export class DeepResearch {
     let reason = 'The narrative could not be validated against its cited claims.';
     try {
       const result = parseObject(await context.ask(modelPrompt(
-        'Audit the briefing prose against the claims it actually cites. Accept a paragraph only if every concrete assertion, number, date, and attribution follows from its cited evidence, qualifications are preserved, and interpretations are clearly marked. If a heading makes an unsupported assertion, reject its paragraphs. Return {"accepted":["paragraph.id"]} for paragraphs that pass. Never create replacement text.',
+        'Audit the briefing prose against the claims it actually cites. Accept a paragraph only if every concrete assertion, number, date, and attribution follows from its cited evidence, qualifications are preserved, and interpretations are clearly marked. If a heading makes an unsupported assertion, reject its paragraphs. Return {"accepted":["paragraph.id"],"rejected":[{"id":"paragraph.id","reason":"specific evidence gap"}]}. Give a short reason for each rejection. Never create replacement text.',
         { evidence: briefingEvidence(state), paragraphs },
-      )));
+      ), output => {
+        if ((output.accepted as string[]).some(id => !paragraphs.some(paragraph => paragraph.id === id))) {
+          throw new Error('Audit referenced a paragraph outside the draft');
+        }
+      }));
       const accepted = Array.isArray(result.accepted) ? result.accepted.filter(id => typeof id === 'string') : [];
-      briefing = briefingReview(draft, new Set(accepted));
-    } catch {
+      const acceptedIds = new Set(accepted);
+      const rejected = paragraphs.filter(item => !acceptedIds.has(item.id)).map(item => ({
+        id: item.id, reason: text(records(result.rejected).find(row => row.id === item.id)?.reason) || 'The auditor did not supply a reason.',
+      }));
+      briefing = briefingReview(draft, acceptedIds);
+      if (state.summaryRepair && state.proseAudit) {
+        state.proseAudit.rewritten = briefing?.summary.length ?? 0;
+      } else state.proseAudit = { accepted: acceptedIds.size, rejected, rewritten: 0 };
+    } catch (error) {
+      if (error instanceof ResearchQuotaWait) throw error;
       context.ensureCurrent();
       reason = 'The briefing check was unavailable under the current provider limits.';
     }
+    if (state.summaryRepair) {
+      briefing = { ...state.summaryRepair, summary: briefing?.summary ?? [] };
+      state.summaryRepair = undefined;
+    } else if (briefing && !briefing.summary.length && briefing.sections.length && draft.summary.length) {
+      state.summaryRepair = briefing;
+    }
     state.synthesis = briefing ? { status: 'ready', briefing } : { status: 'unavailable', reason };
     context.checkpoint(() => {
-      this.store.updateStep(step.id, { evidence: { reason: briefing ? 'Checked the briefing prose against the cited evidence.' : reason } });
+      this.store.updateStep(step.id, { evidence: { reason: briefing ? 'Checked the briefing prose against the cited evidence.' : reason, audit: state.proseAudit } });
       this.next(session, state);
     });
   }
@@ -572,7 +703,13 @@ export class DeepResearch {
       claims.map(claim => ({ id: claim.id, text: claim.text, evidence: claim.evidence.map((link, index) => ({
         index, ...link, title: state.sources.find(source => source.id === link.sourceId)?.title,
       })) })),
-    )));
+    ), output => {
+      const audits = records(output.audits);
+      if (audits.length !== claims.length || claims.some(claim => {
+        const audit = audits.find(item => item.claimId === claim.id);
+        return !audit || (audit.validLinks as number[]).some(index => index >= claim.evidence.length);
+      })) throw new Error('Audit must cover each supplied claim once and reference only its indexed quotations');
+    }));
     for (const claim of claims) {
       const audit = records(result.audits).find(item => item.claimId === claim.id);
       const accepted = Array.isArray(audit?.validLinks)
@@ -603,6 +740,9 @@ export class DeepResearch {
         const next = this.alternative(question, '', session.topic);
         question.status = next ? 'open' : 'exhausted';
         question.nextQuery = next;
+        question.nextAction = next ?? 'Find independent evidence that directly supports the unresolved part.';
+        question.outcome = checked.some(claim => claim.audit === 'checked') ? 'partial' : next ? undefined : 'exhausted';
+        question.closure = next ? undefined : 'No distinct follow-up remained after citation audit.';
         question.reason = 'Citation audit found insufficient support for the previous conclusion.';
       }
     }
@@ -623,9 +763,10 @@ export class DeepResearch {
 
   private async publish(session: ResearchSession, step: ResearchStep, state: DeepResearchState, context: StepContext): Promise<void> {
     const gaps = state.questions.some(question => question.status === 'exhausted' || question.status === 'deferred');
-    const reason = gaps ? 'Research finished with open questions after useful search paths were exhausted.'
+    const reason = state.rebuilding ? (state.stopReason ?? 'Briefing rebuilt from saved evidence. Pending research areas follow.') : gaps ? 'Research finished with open questions after useful search paths were exhausted.'
       : 'Research finished after priority questions were answered and promising leads were reviewed.';
     state.stopReason = reason;
+    state.rebuilding = undefined;
     const markdown = renderDeepReport(session.topic, state, reason, { final: true });
     const name = `Research_${session.id}_${step.id}`;
     context.ensureCurrent();

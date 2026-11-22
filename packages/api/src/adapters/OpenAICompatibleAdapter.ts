@@ -22,6 +22,7 @@ export class OpenAICompatibleAdapter implements LLMProvider {
   private _supportsTools: boolean;
   private extraHeaders: Record<string, string>;
   private embedModel?: string;
+  private readonly chatParameters?: (options?: LLMOptions) => Record<string, unknown>;
 
   constructor(opts: {
     apiKey: string;
@@ -32,6 +33,7 @@ export class OpenAICompatibleAdapter implements LLMProvider {
     supportsTools?: boolean;
     extraHeaders?: Record<string, string>;
     embedModel?: string;
+    chatParameters?: (options?: LLMOptions) => Record<string, unknown>;
   }) {
     this.client = new OpenAI({
       apiKey: opts.apiKey,
@@ -43,6 +45,7 @@ export class OpenAICompatibleAdapter implements LLMProvider {
     this._contextWindow = opts.contextWindow ?? 32_768;
     this._supportsTools = opts.supportsTools ?? false;
     this.extraHeaders = opts.extraHeaders ?? {};
+    this.chatParameters = opts.chatParameters;
     if (opts.embedModel) {
       this.embedModel = opts.embedModel;
       this.embed = this._embed.bind(this);
@@ -74,6 +77,8 @@ export class OpenAICompatibleAdapter implements LLMProvider {
       max_tokens: options?.maxTokens ?? defaultMaxTokens,
       ...(options?.stopSequences ? { stop: options.stopSequences } : {}),
       ...(options?.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
+      ...(options?.responseSchema ? { response_format: { type: 'json_schema', json_schema: options.responseSchema } } : {}),
+      ...this.chatParameters?.(options),
     };
 
     try {
@@ -89,6 +94,7 @@ export class OpenAICompatibleAdapter implements LLMProvider {
         });
       }
       const choice = response.choices?.[0];
+      if (choice?.finish_reason) options?.onFinishReason?.(choice.finish_reason);
       const content = choice?.message?.content;
       const reasoning = (choice?.message as any)?.reasoning || (choice?.message as any)?.reasoning_content;
       if (content && content.trim()) {

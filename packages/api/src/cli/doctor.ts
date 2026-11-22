@@ -17,6 +17,7 @@ import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
 import 'dotenv/config';
+import { nvidiaResearchKey, selectedNvidiaResearchModels } from '../engine/NvidiaResearchModels.js';
 import { contextualInsertionFunction } from '../engine/personalityGbrain.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -60,6 +61,19 @@ async function checkLLMProviders(): Promise<boolean> {
     info('GROQ_API_KEY not set (optional)');
   }
 
+  if (process.env.JARVIS_NVIDIA_NIM_ENABLED === 'true') {
+    if (nvidiaResearchKey()) {
+      try {
+        pass(`NVIDIA NIM configured for deep research (${selectedNvidiaResearchModels().length} models, access checked on use)`);
+        anyAvailable = true;
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error));
+      }
+    } else {
+      warn('NVIDIA NIM is enabled. Set NVIDIA_API_KEY to a free NVIDIA Developer Program key.');
+    }
+  }
+
   // Mistral
   if (process.env.MISTRAL_API_KEY) {
     pass(`Mistral configured (${process.env.MISTRAL_CODE_MODEL || 'codestral-latest'})`);
@@ -100,26 +114,29 @@ async function checkLLMProviders(): Promise<boolean> {
     info('Cerebras key present but CEREBRAS_ENABLED != true (billing paused)');
   }
 
-  // Ollama
-  const ollamaHost = process.env.OLLAMA_HOST || 'http://localhost:11434';
-  try {
-    const res = await fetch(`${ollamaHost}/api/tags`, { signal: AbortSignal.timeout(2000) });
-    if (res.ok) {
-      const data = await res.json() as { models?: Array<{ name: string }> };
-      const models = data.models || [];
-      pass(`Ollama running (${models.length} models available)`);
-      const targetModel = process.env.OLLAMA_MODEL || 'gemma3:4b';
-      if (models.some((m: { name: string }) => m.name.startsWith(targetModel.split(':')[0]))) {
-        pass(`Target model ${targetModel} found`);
+  if (process.env.OLLAMA_LOCAL_ENABLED === 'false') {
+    info('Ollama Local disabled by OLLAMA_LOCAL_ENABLED=false');
+  } else {
+    const ollamaHost = process.env.OLLAMA_HOST || 'http://localhost:11434';
+    try {
+      const res = await fetch(`${ollamaHost}/api/tags`, { signal: AbortSignal.timeout(2000) });
+      if (res.ok) {
+        const data = await res.json() as { models?: Array<{ name: string }> };
+        const models = data.models || [];
+        pass(`Ollama running (${models.length} models available)`);
+        const targetModel = process.env.OLLAMA_MODEL || 'gemma3:4b';
+        if (models.some((m: { name: string }) => m.name.startsWith(targetModel.split(':')[0]))) {
+          pass(`Target model ${targetModel} found`);
+        } else {
+          warn(`Target model ${targetModel} not found — run: ollama pull ${targetModel}`);
+        }
+        anyAvailable = true;
       } else {
-        warn(`Target model ${targetModel} not found — run: ollama pull ${targetModel}`);
+        warn(`Ollama responded with ${res.status}`);
       }
-      anyAvailable = true;
-    } else {
-      warn(`Ollama responded with ${res.status}`);
+    } catch {
+      info(`Ollama not running at ${ollamaHost} (optional local LLM/embedding fallback)`);
     }
-  } catch {
-    info(`Ollama not running at ${ollamaHost} (optional local LLM/embedding fallback)`);
   }
 
   if (!anyAvailable) {

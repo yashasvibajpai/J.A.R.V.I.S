@@ -7,14 +7,16 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import type { Message } from '@jarvis/shared';
 import { ResearchEngine } from '../src/engine/ResearchEngine.js';
-import type { SmartRouter } from '../src/engine/SmartRouter.js';
+import { ResearchQuotaWait, type SmartRouter } from '../src/engine/SmartRouter.js';
 import { FileService } from '../src/services/FileService.js';
 import { canonicalResearchUrl, collectResearchDocument, ResearchSourceReadError } from '../src/services/ResearchSourceReader.js';
 import type { WebSearchService } from '../src/services/WebSearchService.js';
 import { SQLiteResearchStore } from '../src/stores/SQLiteResearchStore.js';
+import { retrieveResearchPassages, passageFingerprint } from '../src/engine/ResearchRetrieval.js';
+import type { DeepResearchState, ResearchQuestion } from '../src/stores/ResearchWorkspace.js';
 
 async function fixture(context: { after: (callback: () => Promise<void>) => void }, model: (messages: Message[]) => Promise<string>, withSources = true,
-  overrides?: { search?: (query: string) => Promise<{ url: string; title: string }[]>; rejectSource?: (url: string) => void },
+  overrides?: { search?: (query: string) => Promise<{ url: string; title: string }[]>; rejectSource?: (url: string) => void | Promise<void> },
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'jarvis-deep-'));
   const store = new SQLiteResearchStore(join(directory, 'research.db'));
@@ -26,7 +28,7 @@ async function fixture(context: { after: (callback: () => Promise<void>) => void
   } as unknown as WebSearchService;
   const reader = {
     open: async (url: string, title: string) => {
-      overrides?.rejectSource?.(url);
+      await overrides?.rejectSource?.(url);
       const family = new URL(url).hostname;
       const text = family.startsWith('official')
         ? 'The commissioning record identifies the factory as actively producing commercial units.'
@@ -130,6 +132,36 @@ test('an unavailable briefing writer still publishes an explicitly labeled evide
   assert.match(finished.finalReport!, /Pending research areas/);
 });
 
+test('briefing synthesis and audit wait for quota on a later tick before publishing', async context => {
+  const blocked = new Set<string>();
+  const { engine, store, tick } = await fixture(context, async messages => {
+    const prompt = messages[0].content;
+    const phase = ['Write a coherent', 'Audit the briefing prose'].find(prefix => prompt.startsWith(prefix));
+    if (phase && !blocked.has(phase)) {
+      blocked.add(phase);
+      throw new ResearchQuotaWait(Date.now() + 60_000);
+    }
+    return model(messages);
+  });
+  const mission = await engine.startMission('Briefing quota recovery', 'deep');
+  engine.stop();
+  const postponed = new Set<string>();
+  for (let i = 0; i < 40; i++) {
+    await tick();
+    const { session, steps } = await engine.getStatus(mission.id);
+    if (session?.status === 'completed') {
+      assert.deepEqual([...postponed], ['deep_synthesize', 'deep_check_briefing']);
+      assert.match(session.finalReport!, /Commissioning and continued operation/);
+      return;
+    }
+    assert.notEqual(session?.status, 'failed', session?.error);
+    if (!session?.retryAt) continue;
+    postponed.add(steps.find(step => step.status === 'pending')!.stepType);
+    store.updateSession(mission.id, { retryAt: 0 });
+  }
+  assert.fail('Briefing did not publish after the quota windows reopened');
+});
+
 test('the planner finishes with disclosed gaps when no source yields evidence', async context => {
   const { engine, tick } = await fixture(context, model, false);
   const mission = await engine.startMission('A topic with no available sources', 'deep');
@@ -227,6 +259,59 @@ test('original-document retrieval rejects private addresses and strips tracking 
   assert.equal(canonicalResearchUrl('https://example.org/a?utm_source=copy#x'), 'https://example.org/a');
 });
 
+test('retrieval preserves relevant early evidence after many unrelated sources arrive', () => {
+  const question: ResearchQuestion = { id: 'q', lens: 'depth', question: 'Factory production shipments in 2024',
+    rationale: 'Check milestones', priority: 6, status: 'open', tried: [] };
+  const state: DeepResearchState = { claims: [], instructions: [], questions: [question], sources: Array.from({ length: 15 }, (_, index) => ({
+    id: 's' + index, title: 'Record', family: 'f' + index, url: 'https://example.org/' + index,
+    retrievedAt: new Date().toISOString(), passages: [{ locator: 'Section 1',
+      text: index === 0 ? 'Factory manufacturing output and shipments increased in 2024 after commissioning.' : 'An unrelated account of university admissions.' }],
+  })) };
+  const retrieved = retrieveResearchPassages(state, question);
+  assert.equal(retrieved[0].sourceId, 's0');
+  assert.equal(retrieved.length, 1);
+  assert.equal(passageFingerprint(retrieved), passageFingerprint(retrieveResearchPassages(state, question)));
+});
+
+test('source cache expires and excludes failed retrievals', async context => {
+  const { store } = await fixture(context, model);
+  const source = { id: 'src_test', title: 'Record', family: 'example.org', url: 'https://example.org/source',
+    retrievedAt: new Date().toISOString(), passages: [{ locator: 'Section 1', text: 'Source text' }] };
+  store.workspace.cacheSource(source);
+  assert.equal(store.workspace.cachedSource(source.url)?.id, source.id);
+  store.workspace.cacheSource({ ...source, retrievedAt: '2000-01-01T00:00:00Z' });
+  assert.equal(store.workspace.cachedSource(source.url), undefined);
+  store.workspace.cacheSource({ ...source, error: 'HTTP 403' });
+  assert.equal(store.workspace.cachedSource(source.url), undefined);
+});
+
+test('document batches overlap different hosts while serializing requests to the same host', async context => {
+  const activeHosts = new Set<string>();
+  let maximum = 0;
+  const { engine, tick } = await fixture(context, model, true, {
+    search: async () => [
+      { url: 'https://one.example/a', title: 'First record' },
+      { url: 'https://one.example/b', title: 'Second record' },
+      { url: 'https://two.example/c', title: 'Independent record' },
+    ],
+    rejectSource: async url => {
+      const host = new URL(url).hostname;
+      assert(!activeHosts.has(host));
+      activeHosts.add(host);
+      maximum = Math.max(maximum, activeHosts.size);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      activeHosts.delete(host);
+    },
+  });
+  const mission = await engine.startMission('Download scheduling', 'deep');
+  engine.stop();
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(maximum, 2);
+  assert.equal(engine.getResearchState(mission.id)?.sources.length, 3);
+});
+
 test('large PDFs stream to disk and enforce the byte cap without a content length', async context => {
   const signal = new AbortController().signal;
   const megabyte = Buffer.alloc(1024 * 1024);
@@ -307,4 +392,38 @@ test('diagnostics keep timings and errors, with full traces only when opted in',
     if (previous === undefined) delete process.env.JARVIS_RESEARCH_TRACE;
     else process.env.JARVIS_RESEARCH_TRACE = previous;
   }
+});
+
+test('publication repairs a rejected summary, preserves accepted prose, and can rebuild without searches', async context => {
+  let rewrites = 0;
+  const { engine, tick, store } = await fixture(context, async messages => {
+    const prompt = messages[0].content;
+    const data = JSON.parse(messages[1].content);
+    if (prompt.startsWith('Rewrite only the executive summary')) {
+      rewrites++;
+      assert.match(data.rejected[0].reason, /too broad/);
+      return JSON.stringify({ summary: [{ text: 'Two accounts describe the observed operating period.', claimIds: [data.evidence[0].id] }], sections: [], implications: [] });
+    }
+    if (prompt.startsWith('Audit the briefing prose')) {
+      return data.paragraphs.some((item: { id: string }) => item.id.startsWith('section.'))
+        ? JSON.stringify({ accepted: ['section.0.0'], rejected: [{ id: 'summary.0', reason: 'The scope is too broad.' }] })
+        : JSON.stringify({ accepted: ['summary.0'] });
+    }
+    return model(messages);
+  });
+  const mission = await engine.startMission('Briefing repair', 'deep');
+  engine.stop();
+  const published = await runToEnd(engine, mission.id, tick);
+  assert.match(published.finalReport!, /Two accounts describe/);
+  assert.match(published.finalReport!, /The records examine operating status/);
+  assert.equal(engine.getResearchState(mission.id)?.proseAudit?.rewritten, 1);
+  assert(engine.getPerformance(mission.id).timings.some(row => row.phase === 'deep_publish'));
+  const initialSteps = (await store.getSteps(mission.id)).length;
+  engine.rebuildBriefing(mission.id);
+  engine.stop();
+  const rebuilt = await runToEnd(engine, mission.id, tick);
+  assert.notEqual(rebuilt.reportPath, published.reportPath);
+  assert.deepEqual((await store.getSteps(mission.id)).slice(initialSteps).map(step => step.stepType),
+    ['deep_synthesize', 'deep_check_briefing', 'deep_synthesize', 'deep_check_briefing', 'deep_publish']);
+  assert.equal(rewrites, 2);
 });

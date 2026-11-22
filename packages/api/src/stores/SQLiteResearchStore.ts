@@ -119,6 +119,19 @@ export class SQLiteResearchStore {
       );
       CREATE INDEX IF NOT EXISTS idx_research_attempts_session ON research_model_attempts(session_id);
 
+      CREATE TABLE IF NOT EXISTS research_step_timings (
+        step_id TEXT NOT NULL REFERENCES research_steps(id) ON DELETE CASCADE,
+        elapsed_ms INTEGER NOT NULL,
+        retry_after INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_research_step_timings_step ON research_step_timings(step_id);
+      CREATE TABLE IF NOT EXISTS research_route_skips (
+        step_id TEXT NOT NULL REFERENCES research_steps(id) ON DELETE CASCADE,
+        route TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (step_id, route, reason)
+      );
       CREATE TABLE IF NOT EXISTS research_worker (
         slot INTEGER PRIMARY KEY CHECK(slot = 1),
         owner TEXT NOT NULL,
@@ -264,6 +277,26 @@ export class SQLiteResearchStore {
         new Date().toISOString(), error ?? null, process.env.JARVIS_RESEARCH_TRACE === 'true' ? details?.response ?? null : null, id);
   }
 
+  recordStepTiming(stepId: string, elapsedMs: number, retryAfter?: number): void {
+    this.db.prepare('INSERT INTO research_step_timings VALUES (?, ?, ?)').run(stepId, elapsedMs, retryAfter === undefined ? null : Math.max(0, retryAfter - Date.now()));
+  }
+
+  recordRouteSkip(stepId: string, route: string, reason: string): void {
+    this.db.prepare(`INSERT INTO research_route_skips (step_id, route, reason) VALUES (?, ?, ?)
+      ON CONFLICT(step_id, route, reason) DO UPDATE SET count = count + 1`).run(stepId, route, reason);
+  }
+
+  getPerformance(sessionId: string) {
+    const timings = this.db.prepare(`SELECT s.step_type AS phase, SUM(t.elapsed_ms) AS elapsedMs,
+      SUM(t.retry_after IS NOT NULL) AS quotaWaits, COALESCE(SUM(t.retry_after), 0) AS scheduledWaitMs
+      FROM research_step_timings t JOIN research_steps s ON s.id = t.step_id WHERE s.session_id = ? GROUP BY s.step_type`)
+      .all(sessionId) as { phase: string; elapsedMs: number; quotaWaits: number; scheduledWaitMs: number }[];
+    const skips = this.db.prepare(`SELECT k.route, k.reason, SUM(k.count) AS count
+      FROM research_route_skips k JOIN research_steps s ON s.id = k.step_id WHERE s.session_id = ?
+      GROUP BY k.route, k.reason ORDER BY count DESC`).all(sessionId) as { route: string; reason: string; count: number }[];
+    return { timings, skips, attempts: this.getAttemptDetails(sessionId) };
+  }
+
   getAttemptDetails(sessionId: string, traces = false) {
     return this.db.prepare(`SELECT a.id, s.step_number AS step, a.provider_id AS provider, a.model_id AS model, a.outcome,
       a.started_at AS startedAt, a.finished_at AS finishedAt, a.error_detail AS error
@@ -271,6 +304,14 @@ export class SQLiteResearchStore {
       FROM research_model_attempts a JOIN research_steps s ON s.id = a.step_id WHERE a.session_id = ? ORDER BY a.rowid`)
       .all(sessionId) as { id: string; step: number; provider: string; model: string; outcome: string;
         startedAt: string | null; finishedAt: string | null; error: string | null; prompt?: string; response?: string }[];
+  }
+
+  lastSuccessfulModel(sessionId: string, phase: ResearchStep['stepType']): string | undefined {
+    const row = this.db.prepare(`SELECT a.model_id AS modelId
+      FROM research_model_attempts a JOIN research_steps s ON s.id = a.step_id
+      WHERE a.session_id = ? AND s.step_type = ? AND a.outcome = 'succeeded'
+      ORDER BY a.rowid DESC LIMIT 1`).get(sessionId, phase) as { modelId: string } | undefined;
+    return row?.modelId;
   }
 
   getUsage(sessionId: string): ResearchUsage[] {
@@ -341,9 +382,10 @@ export class SQLiteResearchStore {
     }).immediate();
   }
 
-  createMission(topic: string, depth: ResearchDepth = 'brief'): ResearchSession {
+  createMission(topic: string, depth: ResearchDepth = 'brief', actionPlan = false): ResearchSession {
     return this.db.transaction(() => {
       const session = this.createSession(topic, depth === 'deep' ? 1 : 6, depth);
+      if (depth === 'deep' && actionPlan) this.workspace.saveState(session.id, { actionPlan, questions: [], sources: [], claims: [], instructions: [] });
       this.addStep({
         sessionId: session.id,
         stepNumber: 1,
