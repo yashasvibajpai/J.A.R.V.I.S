@@ -84,6 +84,8 @@ export interface ResearchBriefingPoint {
 }
 
 export interface ResearchBriefing {
+  title?: string;
+  scope?: string;
   summary: ResearchBriefingPoint[];
   sections: { heading: string; points: ResearchBriefingPoint[] }[];
   implications: ResearchBriefingPoint[];

@@ -32,10 +32,11 @@ export const researchSchemas = {
     claimId: nonempty, validLinks: array({ type: 'integer', minimum: 0 }), reason: string,
   }, ['reason'])) }),
   deep_synthesize: object({
+    title: nonempty, scope: nonempty,
     summary: array(paragraph),
     sections: array(object({ heading: nonempty, points: array(paragraph, 1) })),
     implications: array(paragraph),
-  }),
+  }, ['title', 'scope']),
   deep_check_briefing: object({ accepted: array(nonempty), rejected: array(object({ id: nonempty, reason: nonempty })) }, ['rejected']),
 } satisfies Record<string, Schema>;
 

@@ -103,24 +103,24 @@ test('deep research audits original citations, rejects fabricated links, and pub
   assert.equal(state.claims.length, 3);
   assert(state.claims.every(claim => claim.verdict === 'corroborated' && claim.audit === 'checked' && claim.evidence.length === 2));
   assert(!finished.finalReport?.includes('src_invented'));
-  const narrative = finished.finalReport!.split('## Evidence and sources')[0];
+  const narrative = finished.finalReport!.split('## Method and limitations')[0];
   assert.match(narrative, /### Commissioning and continued operation/);
   assert.match(narrative, /The records examine operating status from different perspectives/);
   assert.doesNotMatch(narrative, /Commercial operation was documented for|should be discarded/);
   assert.match(narrative, /What the findings mean/);
   const [reExported] = await engine.exportResearchReport(mission.id);
   assert.match(await readFile(reExported, 'utf8'), /### Commissioning and continued operation/);
-  assert(finished.finalReport!.indexOf('## Executive summary') < finished.finalReport!.indexOf('## Evidence and sources'));
+  assert(finished.finalReport!.indexOf('## Bottom line') < finished.finalReport!.indexOf('## Method and limitations'));
   assert.equal(finished.finalReport!.match(/^## .+$/gm)?.at(-1), '## Pending research areas');
   assert.match(await readFile(finished.reportPath!, 'utf8'), /Section 1/);
   const pdf = await readFile(finished.pdfPath!, 'latin1');
   assert(pdf.startsWith('%PDF-'));
   assert.match(pdf, /\/Subtype \/Link/);
-  assert.match(pdf, /CORROBORATED|INTERPRETATION/);
-  assert.match(pdf, /0\.88 0\.95 0\.91 rg/);
+  assert.match(pdf, /\/Outlines/);
+  assert.match(pdf, /\/ToUnicode/);
 });
 
-test('an unavailable briefing writer still publishes an explicitly labeled evidence digest', async context => {
+test('an unavailable briefing writer still publishes a concise brief from audited evidence', async context => {
   const { engine, tick } = await fixture(context, async messages => {
     if (messages[0].content.startsWith('Write a coherent')) throw new Error('Provider unavailable');
     return model(messages);
@@ -128,7 +128,8 @@ test('an unavailable briefing writer still publishes an explicitly labeled evide
   const mission = await engine.startMission('Evidence fallback', 'deep');
   engine.stop();
   const finished = await runToEnd(engine, mission.id, tick);
-  assert.match(finished.finalReport!, /Evidence digest/);
+  assert.match(finished.finalReport!, /This brief summarizes the audited findings available at export/);
+  assert.doesNotMatch(finished.finalReport!, /The writer returned|## Evidence and sources/);
   assert.match(finished.finalReport!, /Pending research areas/);
 });
 
@@ -167,7 +168,8 @@ test('the planner finishes with disclosed gaps when no source yields evidence', 
   const mission = await engine.startMission('A topic with no available sources', 'deep');
   engine.stop();
   const finished = await runToEnd(engine, mission.id, tick);
-  assert.match(finished.finalReport!, /useful search paths were exhausted/);
+  assert.match(finished.finalReport!, /Completed with open questions/);
+  assert.match(finished.finalReport!, /No source could be read/);
   assert.equal(finished.findings.length, 0);
   assert(engine.getResearchState(mission.id)!.questions.every(question => question.recoveryRoutes?.includes('alternate')));
 });
@@ -366,7 +368,7 @@ test('paused research can publish a styled briefing without changing mission sta
   const contents = await readFile(markdown, 'utf8');
   assert.match(contents, /Interim briefing/);
   assert.equal(contents.match(/^## .+$/gm)?.at(-1), '## Pending research areas');
-  assert.match(await readFile(pdf, 'latin1'), /0\.05 0\.13 0\.24 rg/);
+  assert.match(await readFile(pdf, 'latin1'), /\/Outlines/);
 });
 
 test('diagnostics keep timings and errors, with full traces only when opted in', async context => {
@@ -426,4 +428,24 @@ test('publication repairs a rejected summary, preserves accepted prose, and can 
   assert.deepEqual((await store.getSteps(mission.id)).slice(initialSteps).map(step => step.stepType),
     ['deep_synthesize', 'deep_check_briefing', 'deep_synthesize', 'deep_check_briefing', 'deep_publish']);
   assert.equal(rewrites, 2);
+});
+
+test('research PDF paginates long tables and maps document edits to rendered pages', async () => {
+  const { researchPdfBuffer, mapResearchPdfPages } = await import('../src/services/ResearchPdf.js');
+  const rows = Array.from({ length: 70 }, (_, index) => `| ${index + 1} | Résumé – Αθήνα – हिन्दी |`);
+  const markdown = ['# Briefing', '## Bottom line', 'See [source](<https://example.com/report>).', '## Evidence', '| Item | Detail |', '| --- | --- |', ...rows].join('\n');
+  const pdf = (await researchPdfBuffer(markdown)).toString('latin1');
+  assert.match(pdf, /\/Outlines/);
+  assert.match(pdf, /\/ToUnicode/);
+  assert.match(pdf, /\/Subtype \/Link/);
+  const mapped = new Map<number, Set<number>>();
+  mapResearchPdfPages(markdown, (page, lines) => {
+    const indices = mapped.get(page) ?? new Set();
+    lines.forEach(line => indices.add(line));
+    mapped.set(page, indices);
+  });
+  assert(mapped.size > 1);
+  assert(mapped.get(1)?.has(4));
+  assert(!mapped.get(2)?.has(4));
+  assert([...mapped.values()].some(indices => indices.has(75)));
 });

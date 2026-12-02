@@ -56,7 +56,14 @@ export function checkBriefingDraft(value: Record<string, unknown>, evidence: Ret
     const rows = points(section?.points, 3);
     return heading && rows.length ? [{ heading, points: rows }] : [];
   });
-  return summary.length && (summaryOnly || sections.length) ? { summary, sections, implications: summaryOnly ? [] : points(value.implications, 3) } : undefined;
+  const metadata = (field: 'title' | 'scope', limit: number) => {
+    const item = value[field];
+    return typeof item === 'string' && item.trim().length <= limit ? item.trim() || undefined : undefined;
+  };
+  return summary.length && (summaryOnly || sections.length) ? {
+    title: summaryOnly ? undefined : metadata('title', 90), scope: summaryOnly ? undefined : metadata('scope', 170),
+    summary, sections, implications: summaryOnly ? [] : points(value.implications, 3),
+  } : undefined;
 }
 
 export function briefingReview(briefing: ResearchBriefing, accepted: Set<string>): ResearchBriefing | undefined {
@@ -66,5 +73,5 @@ export function briefingReview(briefing: ResearchBriefing, accepted: Set<string>
     return points.length ? [{ ...section, points }] : [];
   });
   const implications = briefing.implications.filter((_, index) => accepted.has(`implication.${index}`));
-  return summary.length || sections.length || implications.length ? { summary, sections, implications } : undefined;
+  return summary.length || sections.length || implications.length ? { ...briefing, summary, sections, implications } : undefined;
 }

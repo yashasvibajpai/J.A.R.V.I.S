@@ -212,7 +212,7 @@ export class ResearchEngine extends EventEmitter {
 
   private renderSnapshot(session: ResearchSession, steps: ResearchStep[], reason: string): string {
     const state = this.getResearchState(session.id);
-    if (state) return renderDeepReport(session.topic, state, reason, { final: session.status === 'completed' });
+    if (state) return renderDeepReport(session.topic, state, reason, { final: session.status === 'completed', asOf: session.updatedAt });
     const clean = (value: string) => value.replace(/[\r\n]+/g, ' ');
     const findings = session.findings.map(finding =>
       `- ${clean(finding.claim)} (${clean(finding.source)})${finding.url ? ` — ${finding.url}` : ''}`);
@@ -587,18 +587,10 @@ Provide a concise factual synthesis (under 250 words) reconciling the findings.`
       .map((f) => `- **${f.source}**: ${f.claim} ${f.url ? `([Source](${f.url}))` : ''}`)
       .join('\n');
 
-    const prompt = `You are J.A.R.V.I.S., generating an executive-grade intelligence briefing for your principal.
-Write a comprehensive, brilliantly structured research report on:
-# "${session.topic}"
+    const prompt = `Write a concise research briefing that answers this question directly:
+${session.topic}
 
-Format the report with clean GitHub-flavored markdown:
-- **Executive Summary** (Key takeaways, bottom line)
-- **Current State of Technology & Breakthroughs**
-- **Key Players, Corporate & Academic Leaders**
-- **Critical Bottlenecks & Geopolitical / Economic Constraints**
-- **Timeline & Commercial Horizon**
-- **Strategic Implications & Recommendations**
-- **Sources & References**
+Start with a short sentence-case title and a Bottom line section that states what the evidence shows and the main uncertainty. Use only the thematic headings the question calls for. Explain why the findings matter and put material gaps under Pending research areas at the end. Distinguish reported facts from implications and recommendations. Cite sources compactly at the relevant paragraph and list the cited works in References. Return GitHub-flavored Markdown.
 
 Incorporate these collected real-time findings:
 ${findingsList}

@@ -1,5 +1,6 @@
 import { writeFileSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
+import { mapResearchPdfPages, researchPdfBuffer } from './ResearchPdf.js';
 
 export interface PdfOptions {
   title?: string;
@@ -44,7 +45,9 @@ export class PdfService {
    * Converts markdown text into a formatted PDF file and saves to disk.
    */
   async markdownToPdf(markdown: string, outputPath: string, options: PdfOptions = {}): Promise<string> {
-    const pdfBuffer = this.generatePdfBuffer(markdown, options);
+    const pdfBuffer = options.theme === 'research'
+      ? await researchPdfBuffer(markdown, options.title)
+      : this.generatePdfBuffer(markdown, options);
     mkdirSync(dirname(outputPath), { recursive: true });
     writeFileSync(outputPath, pdfBuffer);
     return outputPath;
@@ -304,10 +307,12 @@ export class PdfService {
   sourceLinesForPages(markdown: string, first: number, last: number, theme?: PdfOptions['theme']): Set<number> {
     const selected = new Set<number>();
     let pages = 1;
-    this.generatePdfBuffer(markdown, { theme }, (page, lines) => {
+    const capture = (page: number, lines: number[]) => {
       pages = Math.max(page, pages);
       if (page >= first && page <= last) lines.forEach(line => selected.add(line));
-    });
+    };
+    if (theme === 'research') mapResearchPdfPages(markdown, capture);
+    else this.generatePdfBuffer(markdown, { theme }, capture);
     if (last > pages) throw new Error(`This revision has ${pages} PDF page(s)`);
     return selected;
   }
