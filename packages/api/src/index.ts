@@ -9,7 +9,7 @@ import type { Message } from '@jarvis/shared';
 
 import { SmartRouter } from './engine/SmartRouter.js';
 import { buildProviderRegistry } from './engine/provider-registry.js';
-import { OpenClawBridge } from './services/OpenClawBridge.js';
+import { TelegramService } from './services/TelegramService.js';
 import { loadCartridge, buildSystemPrompt } from './engine/personality.js';
 import {
   Pipeline,
@@ -21,9 +21,7 @@ import { profileInjectionMiddleware, profileExtractionMiddleware } from './engin
 import { taskRecallMiddleware, taskExtractionMiddleware } from './engine/task-middleware.js';
 import { calendarMiddleware } from './engine/calendar-middleware.js';
 import { knowledgeMiddleware } from './engine/knowledge-middleware.js';
-import { tokenTruncationMiddleware } from './engine/token-middleware.js';
-import { toolCatalogueMiddleware } from './engine/tool-catalogue.js';
-import { openclawActionMiddleware } from './engine/openclaw-middleware.js';
+import { contextCompactionMiddleware, compactMessagesWithLLM } from './engine/token-middleware.js';
 import { gbrainMiddleware } from './engine/gbrain-middleware.js';
 import { gbrainExtractionMiddleware } from './engine/gbrain-extraction-middleware.js';
 import { SQLiteMemoryStore } from './stores/SQLiteMemoryStore.js';
@@ -98,9 +96,9 @@ const vaultPath = process.env.OBSIDIAN_VAULT_PATH || '';
 // SmartRouter implements LLMProvider, so it works seamlessly with existing code
 const obsidianCrawler = new ObsidianCrawler(vaultPath, chain, vectorStore, syncStore);
 
-const openclaw = new OpenClawBridge();
-if (process.env.OPENCLAW_ENABLED === 'true') {
-  console.log('[init] ✓ OpenClaw Gateway bridge active');
+const telegram = new TelegramService();
+if (telegram.isConfigured()) {
+  console.log('[init] ✓ Telegram Bot Service active');
 }
 
 const webSearch = new WebSearchService();
@@ -118,23 +116,21 @@ console.log('[init] ✓ FileService active (Markdown & native PDF compilation)')
 const pipeline = new Pipeline()
   .use(observabilityMiddleware())
   .use(systemPromptMiddleware(systemPrompt))
-  .use(toolCatalogueMiddleware(openclaw, profileStore))
   .use(filePromptMiddleware())
   .use(questionPromptMiddleware())
   .use(calendarMiddleware(profileStore))
   .use(profileInjectionMiddleware(profileStore))
   .use(memoryRecallMiddleware(memoryStore))
   .use(knowledgeMiddleware(vectorStore, chain))
-  .use(gbrainMiddleware())
-  .use(webSearchMiddleware(webSearch))
+  .use(gbrainMiddleware(chain))
+  .use(webSearchMiddleware(webSearch, chain))
   .use(taskRecallMiddleware(taskStore, reminderStore))
-  .use(tokenTruncationMiddleware(6000))
+  .use(contextCompactionMiddleware({ router: chain, llm: chain, sessionStore }))
   .markLlmBoundary()  // ← buildContext() stops here; streaming handles LLM itself
   .use(llmCallMiddleware(chain))
   // Post-LLM steps:
   .use(fileActionMiddleware(fileService))
   // Fire-and-forget steps:
-  .use(openclawActionMiddleware(openclaw, chain, profileStore))
   .use(memoryExtractionMiddleware(memoryStore, chain))
   .use(taskExtractionMiddleware(taskStore, reminderStore, captureStore, chain))
   .use(profileExtractionMiddleware(profileStore, chain))
@@ -173,31 +169,26 @@ app.get('/api/providers', async (_req: Request, res: Response) => {
   res.json({ providers: dashboard });
 });
 
-// Confirm and execute a pending OpenClaw action
-app.post('/api/actions/confirm', async (req: Request, res: Response) => {
-  try {
-    const { actionId, tool, params, sessionId } = req.body;
-    
-    if (!actionId || !tool) {
-      return res.status(400).json({ error: 'Missing action details' });
-    }
-
-    console.log(`[OpenClaw] User confirmed action execution: ${tool}`);
-    const toolResult = await openclaw.invokeTool(tool, params || {});
-    
-    // In a full implementation, we'd append this result to the session history
-    // and make a follow-up LLM call to synthesize the result.
-    // For now, we return the raw tool result so the UI can display it.
-    
-    res.json({
-      status: 'executed',
-      tool,
-      result: toolResult
-    });
-  } catch (error: any) {
-    console.error(`[OpenClaw] Action execution failed:`, error);
-    res.status(500).json({ error: error.message });
+// Telegram endpoints
+app.get('/api/telegram/status', async (_req: Request, res: Response) => {
+  const configured = telegram.isConfigured();
+  if (!configured) {
+    return res.json({ configured: false });
   }
+  const info = await telegram.getMe();
+  res.json({ configured: true, bot: info.result, error: info.error });
+});
+
+app.post('/api/telegram/send', async (req: Request, res: Response) => {
+  const { message, chatId } = req.body;
+  if (!message) {
+    return res.status(400).json({ error: 'Missing message parameter' });
+  }
+  const result = await telegram.sendMessage(message, { chatId });
+  if (!result.ok) {
+    return res.status(500).json({ error: result.error });
+  }
+  res.json({ success: true, messageId: result.messageId });
 });
 
 // Chat endpoint
@@ -219,7 +210,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     let actualHistory = history ?? [];
 
     if (sessionId) {
-      actualHistory = sessionStore.getMessages(sessionId);
+      actualHistory = sessionStore.getEffectiveHistory(sessionId).messages;
     } else {
       // Create a new session on first chat, extracting a simple title
       const title = message.length > 30 ? message.substring(0, 30) + '...' : message;
@@ -234,7 +225,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
 
     console.log(`\n[chat] session: ${sessionId} | user: "${message.substring(0, 80)}${message.length > 80 ? '...' : ''}"`);
 
-    const result = await pipeline.run(message, actualHistory);
+    const result = await pipeline.run(message, actualHistory, sessionId);
 
     // Persist Assistant Response Immediately
     if (sessionId && result.response) {
@@ -300,7 +291,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     let actualHistory = history ?? [];
 
     if (sessionId) {
-      actualHistory = sessionStore.getMessages(sessionId);
+      actualHistory = sessionStore.getEffectiveHistory(sessionId).messages;
     } else {
       const title = message.length > 30 ? message.substring(0, 30) + '...' : message;
       const s = sessionStore.createSession(title);
@@ -311,10 +302,10 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
       sessionStore.appendMessage(sessionId, { role: 'user', content: message });
     }
 
-    // ── Run pre-LLM pipeline steps (recall, inject, truncate) ────────────────
+    // ── Run pre-LLM pipeline steps (recall, inject, compact) ─────────────────
     // buildContext() stops just before llmCallMiddleware — ctx.messages is now
     // enriched with memories, profile, calendar, RAG chunks, task list.
-    const ctx = await pipeline.buildContext(message, actualHistory);
+    const ctx = await pipeline.buildContext(message, actualHistory, sessionId);
 
     console.log(`\n[stream] session: ${sessionId} | user: "${message.substring(0, 80)}${message.length > 80 ? '...' : ''}"`);
     if (ctx.metadata.memoriesRecalled) {
@@ -342,6 +333,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
       metadata: {
         memoriesRecalled: ctx.metadata.memoriesRecalled ?? 0,
         ragSources: ctx.metadata.ragSources || [],
+        contextBudget: ctx.metadata.contextBudget,
       },
     })}\n\n`);
     res.end();
@@ -388,6 +380,48 @@ app.get('/api/sessions/:id/messages', async (req: Request, res: Response) => {
 app.delete('/api/sessions/:id', async (req: Request, res: Response) => {
   sessionStore.deleteSession(req.params.id as string);
   res.json({ deleted: true });
+});
+
+app.post('/api/sessions/:id/compact', async (req: Request, res: Response) => {
+  try {
+    const id = req.params.id as string;
+    const { focus } = (req.body || {}) as { focus?: string };
+    const stored = sessionStore.getStoredMessages(id);
+    if (stored.length === 0) {
+      res.status(404).json({ error: 'Session has no messages to compact' });
+      return;
+    }
+
+    const latest = sessionStore.getLatestCompaction(id);
+    const startIdx = latest
+      ? Math.max(0, stored.findIndex((m) => m.id === latest.coveredUntilMessageId) + 1)
+      : 0;
+    const toCompact = stored.slice(startIdx);
+    if (toCompact.length === 0) {
+      res.json({ compacted: false, compaction: latest, message: 'Already compacted up to latest message' });
+      return;
+    }
+
+    const summary = await compactMessagesWithLLM(
+      chain,
+      toCompact.map((m) => ({ role: m.role, content: m.content })),
+      latest?.summaryMarkdown,
+      focus
+    );
+    const sourceTokensEst = Math.ceil(toCompact.reduce((a, m) => a + m.content.length, 0) / 4);
+    const compactedTokensEst = Math.ceil(summary.length / 4);
+    const compaction = sessionStore.saveCompaction(
+      id,
+      summary,
+      toCompact[toCompact.length - 1].id,
+      toCompact.length,
+      sourceTokensEst,
+      compactedTokensEst
+    );
+    res.json({ compacted: true, compaction });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 // ─── Memory & Profile Inspection Endpoints ──────────────────────────────────

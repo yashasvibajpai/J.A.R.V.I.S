@@ -1,5 +1,7 @@
 import { google } from 'googleapis';
-import type { Middleware } from './pipeline.js';
+import { recordInjectionChars, type Middleware } from './pipeline.js';
+import { classifyTask } from './SmartRouter.js';
+import { shouldInjectCalendar } from './context-distill.js';
 import type { ProfileStore } from '@jarvis/shared';
 
 /**
@@ -11,6 +13,11 @@ import type { ProfileStore } from '@jarvis/shared';
  */
 export function calendarMiddleware(profileStore: ProfileStore): Middleware {
   return async (ctx, next) => {
+    const taskType = classifyTask(ctx.userMessage || '', ctx.messages);
+    if (!shouldInjectCalendar(ctx.userMessage || '', taskType)) {
+      return await next();
+    }
+
     try {
       const profile = await profileStore.getProfile('default');
       const refreshToken = profile?.preferences?.google_refresh_token;
@@ -65,6 +72,7 @@ export function calendarMiddleware(profileStore: ProfileStore): Middleware {
 
       const sysIndex = ctx.messages.findIndex((m) => m.role === 'system');
       ctx.messages.splice(sysIndex + 1, 0, injection);
+      recordInjectionChars(ctx, 'calendar', injection.content.length);
 
     } catch (err: any) {
       if (err?.message?.includes('invalid_grant') || String(err).includes('invalid_grant')) {

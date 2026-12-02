@@ -2,6 +2,20 @@ import type { Message } from '@jarvis/shared';
 
 // ─── Middleware Types ────────────────────────────────────────────────────────
 
+export interface ContextBudgetBreakdown {
+  systemCoreChars: number;
+  injectedCharsByMiddleware: Record<string, number>;
+  totalInjectedChars: number;
+  historyChars: number;
+  historyTurns: number;
+  totalEstimatedTokens: number;
+  targetModelId?: string;
+  targetProviderId?: string;
+  effectiveSmartBudget: number;
+  utilizationPct: number;
+  inDumbZone: boolean;
+}
+
 /**
  * A pipeline context bag that flows through every middleware step.
  * Each step can read from and write to this object.
@@ -9,6 +23,9 @@ import type { Message } from '@jarvis/shared';
 export interface PipelineContext {
   /** The original user message */
   userMessage: string;
+
+  /** Optional session ID for compaction checkpoints */
+  sessionId?: string;
 
   /** Accumulated messages to send to the LLM (system + history + current) */
   messages: Message[];
@@ -20,7 +37,7 @@ export interface PipelineContext {
   metadata: Record<string, any>;
 
   /** 
-   * An action requested by the LLM that needs to be executed via OpenClaw.
+   * An action requested by the LLM that needs user confirmation or external dispatch.
    * If safetyTier is 'destructive', it blocks the pipeline and waits for user confirmation.
    */
   pendingAction?: {
@@ -29,6 +46,66 @@ export interface PipelineContext {
     params: Record<string, any>;
     safetyTier: 'safe' | 'destructive';
   };
+}
+
+/**
+ * Records character count injected by a named middleware for context-budget telemetry.
+ */
+export function recordInjectionChars(ctx: PipelineContext, source: string, chars: number): void {
+  if (!ctx.metadata.injectedCharsByMiddleware) {
+    ctx.metadata.injectedCharsByMiddleware = {} as Record<string, number>;
+  }
+  const map = ctx.metadata.injectedCharsByMiddleware as Record<string, number>;
+  map[source] = (map[source] ?? 0) + Math.max(0, chars);
+}
+
+/**
+ * Computes a full per-section context budget breakdown from the current PipelineContext.
+ */
+export function computeContextBudget(
+  ctx: PipelineContext,
+  budgetInfo?: {
+    providerId?: string;
+    modelId?: string;
+    effectiveSmartBudget?: number;
+  }
+): ContextBudgetBreakdown {
+  const injectedCharsByMiddleware: Record<string, number> = {
+    ...(ctx.metadata.injectedCharsByMiddleware ?? {}),
+  };
+  const totalInjectedChars = Object.values(injectedCharsByMiddleware).reduce((a, b) => a + b, 0);
+
+  const systemTotalChars = ctx.messages
+    .filter((m) => m.role === 'system')
+    .reduce((acc, m) => acc + (m.content?.length || 0), 0);
+  const systemCoreChars = Math.max(0, systemTotalChars - totalInjectedChars);
+
+  const nonSystem = ctx.messages.filter((m) => m.role !== 'system');
+  const historyChars = nonSystem.reduce((acc, m) => acc + (m.content?.length || 0), 0);
+  const totalChars = systemTotalChars + historyChars;
+  const totalEstimatedTokens = Math.ceil(totalChars / 4);
+  const effectiveSmartBudget = budgetInfo?.effectiveSmartBudget ?? 6000;
+  const utilizationPct = effectiveSmartBudget > 0
+    ? Math.round((totalEstimatedTokens / effectiveSmartBudget) * 100)
+    : 0;
+
+  const breakdown: ContextBudgetBreakdown = {
+    systemCoreChars,
+    injectedCharsByMiddleware,
+    totalInjectedChars,
+    historyChars,
+    historyTurns: nonSystem.length,
+    totalEstimatedTokens,
+    targetModelId: budgetInfo?.modelId,
+    targetProviderId: budgetInfo?.providerId,
+    effectiveSmartBudget,
+    utilizationPct,
+    // Smart budget is already ~40% of window/TPM, so >100% of smart budget means entering the dumb zone
+    inDumbZone: utilizationPct > 100,
+  };
+
+  ctx.metadata.contextBudget = breakdown;
+  return breakdown;
 }
 
 /**
@@ -113,9 +190,10 @@ export class Pipeline {
   }
 
   /** Run the full pipeline for a user message */
-  async run(userMessage: string, history: Message[] = []): Promise<PipelineContext> {
+  async run(userMessage: string, history: Message[] = [], sessionId?: string): Promise<PipelineContext> {
     const ctx: PipelineContext = {
       userMessage,
+      sessionId,
       messages: [...history],
       metadata: {},
     };
@@ -141,9 +219,10 @@ export class Pipeline {
    *
    * If no boundary is marked, runs all middleware (falls back to full run).
    */
-  async buildContext(userMessage: string, history: Message[] = []): Promise<PipelineContext> {
+  async buildContext(userMessage: string, history: Message[] = [], sessionId?: string): Promise<PipelineContext> {
     const ctx: PipelineContext = {
       userMessage,
+      sessionId,
       messages: [...history],
       metadata: {},
     };

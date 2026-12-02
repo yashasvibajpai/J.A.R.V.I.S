@@ -1,5 +1,7 @@
 import { spawn } from 'child_process';
-import type { Middleware } from './pipeline.js';
+import type { LLMProvider } from '@jarvis/shared';
+import { recordInjectionChars, type Middleware } from './pipeline.js';
+import { distillColdContext } from './context-distill.js';
 
 const REALTIME_NEWS_INDICATORS = [
   'latest', 'news', 'today', 'current', 'update', 'breaking',
@@ -14,7 +16,7 @@ const PERSONAL_NOTE_INDICATORS = [
   'writeup', 'personal', 'private', 'meeting', 'discussion with', 'we',
 ];
 
-export function gbrainMiddleware(): Middleware {
+export function gbrainMiddleware(llm?: LLMProvider, maxColdChars = 2200): Middleware {
   return async (ctx, next) => {
     if (process.env.GBRAIN_ENABLED !== 'true') {
       return await next();
@@ -40,10 +42,19 @@ export function gbrainMiddleware(): Middleware {
       const output = await runGBrainThink(ctx.userMessage);
       
       if (output && output.trim()) {
+        const rawGbrain = output.trim();
+        const { text: distilledBody, distilled } = await distillColdContext(
+          llm,
+          ctx.userMessage,
+          rawGbrain,
+          'GBrain',
+          maxColdChars
+        );
+
         const contextBlock = `## Historical Interaction Context (GBrain)\n` +
           `The following context was synthesized by GBrain from past interactions and workspace history. ` +
           `Use it as background reference for personal projects and past discussions.\n\n` +
-          `${output.trim()}\n`;
+          `${distilledBody}\n`;
 
         // Append to system prompt
         const sysIndex = ctx.messages.findIndex((m) => m.role === 'system');
@@ -53,6 +64,11 @@ export function gbrainMiddleware(): Middleware {
           ctx.messages.unshift({ role: 'system', content: contextBlock });
         }
         ctx.metadata.gbrainThinkRun = true;
+        if (distilled) {
+          ctx.metadata.gbrainDistilled = true;
+          console.log(`[gbrain] Distilled output (${rawGbrain.length} → ${distilledBody.length} chars)`);
+        }
+        recordInjectionChars(ctx, 'gbrain', contextBlock.length);
         console.log('[gbrain] ✓ Context successfully injected into system prompt');
       } else {
         console.log('[gbrain] Query returned empty output');

@@ -1,6 +1,8 @@
-import type { Middleware } from './pipeline.js';
+import type { LLMProvider } from '@jarvis/shared';
+import { recordInjectionChars, type Middleware } from './pipeline.js';
 import type { WebSearchService } from '../services/WebSearchService.js';
 import { classifyTask } from './SmartRouter.js';
+import { distillColdContext } from './context-distill.js';
 
 const REALTIME_KEYWORDS = [
   'latest', 'news', 'today', 'current', 'update', 'breaking',
@@ -55,7 +57,11 @@ export function extractSearchKeywords(prompt: string): string {
  * current event, or informational queries without requiring OpenClaw.
  * Injects verified live search results directly into the system context.
  */
-export function webSearchMiddleware(searchService: WebSearchService): Middleware {
+export function webSearchMiddleware(
+  searchService: WebSearchService,
+  llm?: LLMProvider,
+  maxColdChars = 2400
+): Middleware {
   return async (ctx, next) => {
     const message = ctx.userMessage?.trim() || '';
 
@@ -98,18 +104,32 @@ export function webSearchMiddleware(searchService: WebSearchService): Middleware
             `Always prioritize these live search results over your internal pre-training cutoff or historical knowledge whenever discussing current events, news, companies, executive leadership, or market prices. ` +
             `If the live search results report breaking changes (e.g. leadership departures, resignations, price movements, or events), synthesize and lead with these verified facts rather than relying on prior memory.\n\n`;
 
+          let rawResultsText = '';
           if (stockData) {
-            searchBlock += `${stockData}\n`;
+            rawResultsText += `${stockData}\n`;
           }
 
           if (results.length > 0) {
-            searchBlock += `### Live Web News & Articles\n`;
+            rawResultsText += `### Live Web News & Articles\n`;
             for (const res of results) {
               const pubInfo = res.publishedAt ? ` [Published: ${res.publishedAt}]` : '';
-              searchBlock += `- [${res.source || 'Web'}] **${res.title}**${pubInfo}\n`;
-              searchBlock += `  ${res.snippet}\n`;
-              searchBlock += `  Link: ${res.url}\n\n`;
+              rawResultsText += `- [${res.source || 'Web'}] **${res.title}**${pubInfo}\n`;
+              rawResultsText += `  ${res.snippet}\n`;
+              rawResultsText += `  Link: ${res.url}\n\n`;
             }
+          }
+
+          const { text: distilledResults, distilled } = await distillColdContext(
+            llm,
+            message,
+            rawResultsText,
+            'Web Search',
+            maxColdChars
+          );
+          searchBlock += distilledResults;
+          if (distilled) {
+            ctx.metadata.webSearchDistilled = true;
+            console.log(`[web-search] Distilled web snippets (${rawResultsText.length} → ${distilledResults.length} chars)`);
           }
 
           // Inject into system prompt
@@ -119,6 +139,7 @@ export function webSearchMiddleware(searchService: WebSearchService): Middleware
           } else {
             ctx.messages.unshift({ role: 'system', content: searchBlock });
           }
+          recordInjectionChars(ctx, 'webSearch', searchBlock.length);
 
           ctx.metadata.webSearchConducted = true;
           ctx.metadata.webResultsCount = results.length;

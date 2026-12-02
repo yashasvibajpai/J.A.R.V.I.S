@@ -152,6 +152,10 @@ export interface ProviderProfile {
   state: ProviderState;
   tier: 'free' | 'paid' | 'local';
   contextWindow: number;
+  /** Preferred max input tokens to stay in the model's reasoning sweet spot / TPM headroom */
+  preferredInputTokens?: number;
+  /** Fraction of contextWindow considered the "smart zone" (default 0.40) */
+  smartZoneRatio?: number;
   excludeFromResearch?: boolean;
   researchPool?: {
     ranks: Partial<Record<ResearchPhase, number>>;
@@ -440,6 +444,37 @@ function modelFamily(model: string): string {
   return name.match(/^(?:qwen|gemini|nemotron|mistral|kimi|glm|gemma|minimax|gpt-oss|deepseek|llama)/)?.[0] ?? name;
 }
 
+export interface SmartBudgetInfo {
+  providerId: string;
+  modelId: string;
+  contextWindow: number;
+  smartZoneRatio: number;
+  effectiveSmartBudget: number;
+}
+
+/**
+ * Computes the effective "smart zone" input token budget for a provider profile.
+ * Accounts for:
+ *  - Model's 40% smart-zone window (contextWindow * smartZoneRatio)
+ *  - Model-specific preferredInputTokens (local & small cloud sweet spot)
+ *  - Per-minute rate limits (65% of TPM to avoid 413/429 spikes)
+ *  - Free-tier daily token sustainability (~5% of TPD per turn)
+ */
+export function computeEffectiveSmartBudget(profile: ProviderProfile): number {
+  const ratio = profile.smartZoneRatio ?? 0.40;
+  const windowBudget = Math.floor(profile.contextWindow * ratio);
+  const preferred = profile.preferredInputTokens ?? profile.researchPool?.preferredInputTokens ?? Infinity;
+  const tpmBudget = profile.limits.tokensPerMinute
+    ? Math.floor(profile.limits.tokensPerMinute * 0.65)
+    : Infinity;
+  const tpdBudget =
+    profile.tier === 'free' && profile.limits.tokensPerDay < 10_000_000
+      ? Math.max(2000, Math.floor(profile.limits.tokensPerDay * 0.05))
+      : Infinity;
+
+  return Math.max(512, Math.min(windowBudget, preferred, tpmBudget, tpdBudget));
+}
+
 // ─── SmartRouter ──────────────────────────────────────────────────────────────
 
 /**
@@ -467,6 +502,30 @@ export class SmartRouter implements LLMProvider {
     }
     this.registry = registry;
     this.gate = new RateLimitGate(quota);
+  }
+
+  /**
+   * Returns the effective smart-zone input token budget for the top-ranked
+   * candidate model for a given task type or raw user prompt.
+   */
+  getEffectiveBudget(taskOrPrompt?: TaskType | string): SmartBudgetInfo {
+    const knownTasks: TaskType[] = ['general', 'coding', 'reasoning', 'creative', 'quick', 'tool_use', 'embedding'];
+    const taskType: TaskType =
+      taskOrPrompt && knownTasks.includes(taskOrPrompt as TaskType)
+        ? (taskOrPrompt as TaskType)
+        : taskOrPrompt
+          ? classifyTask(taskOrPrompt)
+          : 'general';
+
+    const ranked = this.rankProviders(taskType);
+    const top = ranked[0] ?? this.registry[0];
+    return {
+      providerId: top.providerId,
+      modelId: top.modelId,
+      contextWindow: top.contextWindow,
+      smartZoneRatio: top.smartZoneRatio ?? 0.40,
+      effectiveSmartBudget: computeEffectiveSmartBudget(top),
+    };
   }
 
   /**

@@ -167,10 +167,10 @@ pnpm jarvis "What's the latest on Iran?"
 - Use `/research rebuild <id>` on a completed, stopped, or failed deep run with audited evidence. The worker queues synthesis, audit, and new Markdown and PDF exports using the saved ledger. The previous exports and document revisions remain available.
 - Use `/research -d --action-plan <topic>` for decisions about what to learn or build. It asks for priorities, sequenced projects, and milestones grounded in the evidence.
 - The dashboard’s **Performance** tab shows active step time, scheduled quota waits, model timeouts, skipped routes, and publication audit decisions. Older runs show model attempt timings where available.
-- On completion, deep research assembles audited findings into a thematic briefing and checks the new prose against its citations. The PDF uses colored evidence labels and linked references. A rejected summary is rewritten and checked separately, so accepted body paragraphs can still be published. If the narrative cannot be checked, the report includes a labeled evidence digest.
+- On completion, deep research assembles audited findings into a thematic briefing and checks the new prose against its citations. Briefings open with a bottom line and use thematic findings, compact linked citations, and a short limitations section. The PDF uses measured type, embedded Noto Sans, section bookmarks, and repeating table headers. A rejected summary is rewritten and checked separately, so accepted body paragraphs can still be published. If the narrative cannot be checked, an abbreviated briefing uses the audited evidence and identifies unresolved questions. The full claim ledger and document history are available through `/research doc bundle <id>`. Set `JARVIS_RESEARCH_PDF_FONT` to an absolute path to a local font for scripts outside the bundled font coverage.
 - Use `/research diagnose <id>` for retrieval failures, question stop decisions, and per-call timing and provider errors. Set `JARVIS_RESEARCH_TRACE=true` before starting the worker to capture full prompts and responses locally, then use `/research diagnose <id> --trace`.
 
-Research requires a configured free model provider. Configure account-specific model and search limits in `.env` where needed. Report export uses the built-in PDF renderer. For PDF text extraction, JARVIS uses Poppler's `pdftotext` or falls back to PDFKit on macOS through the Swift command-line tools. See the [research plan](docs/research-mode-plan.md).
+Research requires a configured free model provider. Configure account-specific model and search limits in `.env` where needed. Research PDF export uses the same pagination for export and page-based document trimming. Page numbers can differ from PDFs exported before the redesign. For PDF text extraction, JARVIS uses Poppler's `pdftotext` or falls back to PDFKit on macOS through the Swift command-line tools. See the [research plan](docs/research-mode-plan.md).
 
 #### NVIDIA NIM deep research pool
 
@@ -408,6 +408,7 @@ This checks Node version, `.env` configuration, provider connectivity, personali
 | `POST` | `/api/actions/confirm` | Execute a confirmed destructive action |
 | `GET` | `/api/sessions` | List all chat sessions |
 | `GET` | `/api/sessions/:id/messages` | Get messages for a session |
+| `POST` | `/api/sessions/:id/compact` | Compact session history into a structured checkpoint |
 | `DELETE` | `/api/sessions/:id` | Delete a session |
 | `GET` | `/api/memories` | List all stored memories |
 | `GET` | `/api/memories/search?q=...` | Search memories by keyword |
@@ -450,15 +451,18 @@ docker run -p 3001:3001 --env-file packages/api/.env jarvis-api
 Every message flows through this chain. Each step is isolated and non-fatal:
 
 ```
- Observability → System Prompt → Tool Catalogue → Calendar
-       → Profile Injection → Memory Recall → Knowledge RAG
-       → GBrain Think → Task Recall → Token Truncation
+ Observability → System Prompt → File/Question Prompts → Calendar (intent-gated)
+       → Profile Injection → Memory Recall → Knowledge RAG (distilled)
+       → GBrain Think (distilled) → Web Search (distilled) → Task Recall (intent-gated)
+       → Context Compaction (Smart-Zone Budget)
        ─── markLlmBoundary() ───
-       → SmartRouter LLM Call → OpenClaw Action
+       → SmartRouter LLM Call → File Action
        → Memory Extraction* → Task Extraction* → Profile Extraction*
        → GBrain Capture*
        (* = async, fire-and-forget via setImmediate)
 ```
+
+In the CLI, use `/context` to inspect smart-zone token utilization and `/compact [focus]` to intentionally compact history into a structured checkpoint.
 
 See [`flow.md`](flow.md) for the complete execution flow with Mermaid diagrams, and [`decisions.md`](decisions.md) for all architectural decisions.
 
@@ -474,6 +478,7 @@ See [`flow.md`](flow.md) for the complete execution flow with Mermaid diagrams, 
 | [`docs/ADR-002.md`](docs/ADR-002.md) | Deployment architecture |
 | [`docs/ADR-003.md`](docs/ADR-003.md) | Async write path, output validation, streaming parity |
 | [`docs/memory-explainer.md`](docs/memory-explainer.md) | How the memory system works |
+| [`docs/context-engineering-plan.md`](docs/context-engineering-plan.md) | Model-aware smart-zone budgeting, compaction, and distillation plan |
 | [`packages/api/.env.example`](packages/api/.env.example) | All environment variables documented |
 
 ---

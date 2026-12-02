@@ -1,5 +1,5 @@
 import type { MemoryStore, LLMProvider } from '@jarvis/shared';
-import type { Middleware } from './pipeline.js';
+import { recordInjectionChars, type Middleware } from './pipeline.js';
 import { parseMemoryOutput } from './llm-output.js';
 
 /**
@@ -37,6 +37,7 @@ export function memoryRecallMiddleware(memoryStore: MemoryStore): Middleware {
         }
 
         ctx.metadata.memoriesRecalled = memories.length;
+        recordInjectionChars(ctx, 'memory', injection.content.length);
         console.log(`[memory] recalled ${memories.length} memories`);
       }
     } catch (err) {

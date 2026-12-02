@@ -107,6 +107,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier: 'free',
       contextWindow: 1_000_000,
+      preferredInputTokens: 20_000,
     });
     console.log(`[registry] ✓ Google AI Studio (${geminiModel}) registered — free tier`);
   }
@@ -130,6 +131,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier: 'free',
       contextWindow: 128_000,
+      preferredInputTokens: 5_000,
     });
     console.log(`[registry] ✓ Groq (${groqModel}) registered — free tier`);
   }
@@ -153,6 +155,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier: 'free',
       contextWindow: 128_000,
+      preferredInputTokens: 12_000,
     });
     console.log('[registry] ✓ Cerebras registered — free tier');
   }
@@ -176,6 +179,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier: 'free',
       contextWindow: 256_000,
+      preferredInputTokens: 24_000,
     });
     console.log('[registry] ✓ Mistral (Codestral + mistral-embed) registered — free tier');
   }
@@ -205,6 +209,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier,
       contextWindow: 128_000,
+      preferredInputTokens: 6_000,
     });
     console.log(`[registry] ✓ OpenRouter (${openrouterModel}) registered — ${tier} tier`);
   }
@@ -223,6 +228,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier: 'free',
       contextWindow: 128_000,
+      preferredInputTokens: 12_000,
     });
     console.log('[registry] ✓ Ollama Cloud registered — free tier');
   }
@@ -243,6 +249,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier: 'local',
       contextWindow: 8192,
+      preferredInputTokens: 3_200,
     });
     console.log('[registry] ✓ Ollama Local registered — unlimited (768-dim embeddings)');
   }
@@ -259,6 +266,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier: 'paid',
       contextWindow: 200_000,
+      preferredInputTokens: 32_000,
     });
     console.log('[registry] ✓ Anthropic Claude registered — paid fallback');
   }
@@ -273,6 +281,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       state: freshState(),
       tier: 'paid',
       contextWindow: 128_000,
+      preferredInputTokens: 28_000,
     });
     console.log('[registry] ✓ OpenAI GPT-4o registered — paid fallback');
   }

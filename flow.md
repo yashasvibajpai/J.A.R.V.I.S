@@ -266,10 +266,10 @@ Each middleware in `packages/api/src/engine/` performs a single, isolated respon
 - **Execution**: Pre-LLM
 - **Action**: If `GBRAIN_ENABLED=true`, spawns `gbrain think "<userMessage>"` CLI subprocess to synthesize historical knowledge across people, companies, and timeline events, injecting the synthesized output into context.
 
-### 10. `tokenTruncationMiddleware`
+### 10. `contextCompactionMiddleware` (`tokenTruncationMiddleware` alias)
 - **Location**: `engine/token-middleware.ts`
-- **Execution**: Pre-LLM (Final safety checkpoint)
-- **Action**: Counts total characters across all messages. If estimated tokens exceed 6,000 (to protect models like Gemma or 8K context windows), iteratively drops the oldest dialogue turns while strictly preserving all system prompt blocks and the latest user prompt.
+- **Execution**: Pre-LLM (Smart-zone budgeting & compaction checkpoint)
+- **Action**: Queries `SmartRouter.getEffectiveBudget()` for the target model's smart-zone ceiling (accounting for 40% of `contextWindow`, `preferredInputTokens`, TPM headroom, and free-tier TPD caps) and records per-section `contextBudget` telemetry. When utilization exceeds the soft threshold, distills the oldest ~65% of dialogue turns into a structured markdown checkpoint (persisted in `SQLiteSessionStore`), falling back to `.shift()` only as an emergency safety guard.
 
 ### 11. `llmCallMiddleware` & `SmartRouter`
 - **Location**: `engine/pipeline.ts` & `engine/SmartRouter.ts`
@@ -517,7 +517,7 @@ All state is stored locally within `packages/data/` for privacy, speed, and zero
 ## 11. Summary of Execution Guarantees
 
 1. **Non-Blocking Resilience**: If Google Calendar fails, LanceDB is unavailable, or a memory query times out, each middleware catches errors gracefully with warnings and continues the conversation.
-2. **Context Window Protection**: The `tokenTruncationMiddleware` guarantees that long dialogue histories will never trigger context overflow crashes on small or local models.
+2. **Context Window Protection**: `contextCompactionMiddleware` keeps prompts inside each model's smart zone via structured compaction checkpoints and falls back to safety trimming only as an emergency guard.
 3. **Safety by Default**: Destructive tool actions (`os.exec`, `file.write`, `message.send`) can **never** execute without explicit user approval through the confirmation API.
 4. **Zero Vendor Lock-in**: All models implement the `LLMProvider` interface (`packages/shared/src/adapters/LLMProvider.ts`). SmartRouter automatically chooses the most cost-effective and capable provider available at runtime.
 5. **Async Write Path**: All post-LLM extraction (memory, task, profile, GBrain) runs via `setImmediate` — fire-and-forget after the HTTP response or SSE stream closes. Response latency is never impacted by write-path LLM calls.

@@ -1,5 +1,6 @@
 import type { VectorStore, LLMProvider } from '@jarvis/shared';
-import type { Middleware } from './pipeline.js';
+import { recordInjectionChars, type Middleware } from './pipeline.js';
+import { distillColdContext } from './context-distill.js';
 
 const REALTIME_NEWS_INDICATORS = [
   'latest', 'news', 'today', 'current', 'update', 'breaking',
@@ -19,7 +20,8 @@ const MAX_RAG_DISTANCE_THRESHOLD = 0.60;
 
 export function knowledgeMiddleware(
   vectorStore: VectorStore,
-  llm: LLMProvider
+  llm: LLMProvider,
+  maxColdChars = 2200
 ): Middleware {
   return async (ctx, next) => {
     // Skip if query is too short or lacks substantive text
@@ -61,15 +63,29 @@ export function knowledgeMiddleware(
 
       console.log(`[knowledge] RAG search injected ${relevantMatches.length} verified matches (threshold <= ${MAX_RAG_DISTANCE_THRESHOLD})`);
 
+      let rawMatchesText = '';
+      for (const match of relevantMatches) {
+        const { fileName, content, tags } = match.metadata || {};
+        console.log(`[knowledge] -> Match: ${fileName} (Distance: ${match.score?.toFixed(3)})`);
+        rawMatchesText += `--- File: ${fileName || 'Unknown'} (Tags: ${tags || 'none'}) ---\n${content}\n\n`;
+      }
+
+      const { text: distilledBody, distilled } = await distillColdContext(
+        llm,
+        ctx.userMessage,
+        rawMatchesText,
+        'Obsidian Vault',
+        maxColdChars
+      );
+
       let contextBlock = `## Verified Personal Knowledge (Obsidian Vault)\n`;
       contextBlock += `The following are private notes, projects, and reference files from the user's personal vault. `;
       contextBlock += `Use them to answer questions about the user's personal life, past projects, or private notes. `;
       contextBlock += `DO NOT mistake historical personal notes as real-time news or current market data.\n\n`;
-
-      for (const match of relevantMatches) {
-        const { fileName, content, tags } = match.metadata || {};
-        console.log(`[knowledge] -> Match: ${fileName} (Distance: ${match.score?.toFixed(3)})`);
-        contextBlock += `--- File: ${fileName || 'Unknown'} (Tags: ${tags || 'none'}) ---\n${content}\n\n`;
+      contextBlock += distilledBody;
+      if (distilled) {
+        ctx.metadata.knowledgeDistilled = true;
+        console.log(`[knowledge] Distilled vault matches (${rawMatchesText.length} → ${distilledBody.length} chars)`);
       }
 
       // Append directly to the main system prompt to ensure local models don't ignore it
@@ -79,6 +95,7 @@ export function knowledgeMiddleware(
       } else {
         ctx.messages.unshift({ role: 'system', content: contextBlock });
       }
+      recordInjectionChars(ctx, 'knowledge', contextBlock.length);
     } catch (err) {
       console.warn(`[knowledge] RAG middleware failed: ${err}`);
     }

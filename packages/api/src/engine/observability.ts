@@ -32,6 +32,12 @@ export function observabilityMiddleware(): Middleware {
 
       console.log(`│ Output:  "${truncate(ctx.response ?? '', 60)}"`);
       console.log(`│ Tokens:  ~${inputTokens} in / ~${outputTokens} out`);
+      const budget = ctx.metadata.contextBudget;
+      if (budget) {
+        const modelLabel = budget.targetModelId ? `${budget.targetProviderId}/${budget.targetModelId}` : 'default';
+        const warn = budget.inDumbZone ? ' ⚠ DUMB-ZONE' : '';
+        console.log(`│ Context: ~${budget.totalEstimatedTokens}/${budget.effectiveSmartBudget} tok (${budget.utilizationPct}% of smart-zone, ${modelLabel})${warn}`);
+      }
       console.log(`│ Memory:  ${ctx.metadata.memoriesRecalled ?? 0} recalled, ${ctx.metadata.memoriesExtracted ?? 0} extracted`);
       console.log(`│ Profile: ${ctx.metadata.profileUpdated ? 'updated' : 'unchanged'}`);
       console.log(`│ Time:    ${duration.toFixed(0)}ms`);

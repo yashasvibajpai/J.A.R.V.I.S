@@ -17,6 +17,13 @@ interface ChatMessage {
     memoriesExtracted?: number;
     profileUpdated?: boolean;
     ragSources?: string[];
+    contextBudget?: {
+      totalEstimatedTokens: number;
+      effectiveSmartBudget: number;
+      utilizationPct: number;
+      inDumbZone: boolean;
+      targetModelId?: string;
+    };
     pendingAction?: {
       id: string;
       tool: string;
@@ -602,6 +609,32 @@ export default function Home() {
                       </div>
                   )}
 
+                  {/* Context Smart-Zone Telemetry */}
+                  {msg.role === 'assistant' && msg.metadata?.contextBudget && (
+                    <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.72rem', opacity: 0.78 }}>
+                      <span style={{
+                        padding: '2px 7px',
+                        borderRadius: 4,
+                        border: `1px solid ${msg.metadata.contextBudget.inDumbZone ? '#ef4444' : 'var(--border, rgba(148,163,184,0.3))'}`,
+                        color: msg.metadata.contextBudget.inDumbZone ? '#ef4444' : 'inherit',
+                      }}>
+                        {msg.metadata.contextBudget.inDumbZone ? '⚠ Dumb-Zone' : 'Smart-Zone'}: {msg.metadata.contextBudget.utilizationPct}% ({msg.metadata.contextBudget.totalEstimatedTokens}/{msg.metadata.contextBudget.effectiveSmartBudget} tok)
+                      </span>
+                      {sessionId && msg.metadata.contextBudget.utilizationPct >= 60 && (
+                        <button
+                          onClick={async () => {
+                            try {
+                              await fetch(`${API_URL}/api/sessions/${sessionId}/compact`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
+                            } catch {}
+                          }}
+                          style={{ fontSize: '0.7rem', padding: '2px 7px', borderRadius: 4, border: '1px solid var(--accent)', color: 'var(--accent)', background: 'transparent', cursor: 'pointer' }}
+                        >
+                          Compact Context
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {/* Action Confirmation Modal */}
                   {msg.metadata?.pendingAction && msg.metadata.pendingAction.safetyTier === 'destructive' && (
                     <div className="action-confirmation-modal">
@@ -879,14 +912,10 @@ function ProfilePanel({
       <div className="panel-card">
         <div className="panel-card-title">🔌 Integrations</div>
         <div className="panel-card-value" style={{ marginTop: '8px' }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
-            <input 
-              type="checkbox" 
-              checked={profile.preferences.openclaw_enabled === undefined ? true : profile.preferences.openclaw_enabled === 'true'} 
-              onChange={(e) => onUpdateProfile({ preferences: { ...profile.preferences, openclaw_enabled: e.target.checked ? 'true' : 'false' } })} 
-            />
-            Enable OpenClaw Routing
-          </label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#94a3b8', fontSize: '13px' }}>
+            <span>📱 Telegram Bot:</span>
+            <span style={{ color: '#10b981' }}>Configured via .env</span>
+          </div>
         </div>
       </div>
     </>

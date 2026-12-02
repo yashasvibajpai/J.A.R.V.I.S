@@ -35,7 +35,7 @@ import { memoryRecallMiddleware, memoryExtractionMiddleware } from '../engine/me
 import { profileInjectionMiddleware, profileExtractionMiddleware } from '../engine/profile-middleware.js';
 import { taskRecallMiddleware, taskExtractionMiddleware } from '../engine/task-middleware.js';
 import { knowledgeMiddleware } from '../engine/knowledge-middleware.js';
-import { tokenTruncationMiddleware } from '../engine/token-middleware.js';
+import { contextCompactionMiddleware, compactMessagesWithLLM, COMPACTION_HEADER } from '../engine/token-middleware.js';
 import { gbrainMiddleware } from '../engine/gbrain-middleware.js';
 import { gbrainExtractionMiddleware } from '../engine/gbrain-extraction-middleware.js';
 import { filePromptMiddleware, fileActionMiddleware } from '../engine/file-middleware.js';
@@ -52,7 +52,10 @@ import { SQLiteSessionStore } from '../stores/SQLiteSessionStore.js';
 import { LanceVectorStore } from '../stores/LanceVectorStore.js';
 import { SQLiteResearchStore } from '../stores/SQLiteResearchStore.js';
 import { SQLiteProviderQuota } from '../stores/SQLiteProviderQuota.js';
+import { SQLiteJobQueue } from '../stores/SQLiteJobQueue.js';
+import { TelegramService } from '../services/TelegramService.js';
 import { ResearchEngine } from '../engine/ResearchEngine.js';
+import { JobRunner, reminderHandler } from '../engine/JobRunner.js';
 import type { Message } from '@jarvis/shared';
 import { researchState, researchUsageSummary, showResearchDashboard } from './research-dashboard.js';
 import { isResearchDocumentHelp, showResearchDocumentHelp } from './research-document-help.js';
@@ -139,6 +142,16 @@ export async function initJarvisSystem() {
   const captureStore = new SQLiteCaptureStore(resolve(dataDir, 'captures.db'));
   const sessionStore = new SQLiteSessionStore(resolve(dataDir, 'sessions.db'));
 
+  // ── Job Queue & Runner ──────────────────────────────────────────────────────
+  const telegram = new TelegramService();
+  const jobQueue = new SQLiteJobQueue(resolve(dataDir, 'jobs.db'));
+  const jobRunner = new JobRunner(
+    jobQueue,
+    [reminderHandler(reminderStore, telegram)],
+    { pollIntervalMs: 60_000 }
+  );
+  jobRunner.start();
+
   const lancedbDir = resolve(dataDir, 'lancedb');
   const vectorStore = new LanceVectorStore(lancedbDir);
   await vectorStore.init();
@@ -165,16 +178,16 @@ export async function initJarvisSystem() {
     .use(profileInjectionMiddleware(profileStore))
     .use(memoryRecallMiddleware(memoryStore))
     .use(knowledgeMiddleware(vectorStore, router))
-    .use(gbrainMiddleware())
-    .use(webSearchMiddleware(webSearch))
+    .use(gbrainMiddleware(router))
+    .use(webSearchMiddleware(webSearch, router))
     .use(taskRecallMiddleware(taskStore, reminderStore))
-    .use(tokenTruncationMiddleware(6000))
+    .use(contextCompactionMiddleware({ router, llm: router, sessionStore }))
     .markLlmBoundary()
     .use(llmCallMiddleware(router))
     // Post-LLM:
     .use(fileActionMiddleware(fileService))
     .use(memoryExtractionMiddleware(memoryStore, router))
-    .use(taskExtractionMiddleware(taskStore, reminderStore, captureStore, router))
+    .use(taskExtractionMiddleware(taskStore, reminderStore, captureStore, router, jobQueue))
     .use(profileExtractionMiddleware(profileStore, router))
     .use(gbrainExtractionMiddleware());
 
@@ -190,6 +203,9 @@ export async function initJarvisSystem() {
     sessionStore,
     researchStore,
     researchEngine,
+    jobQueue,
+    jobRunner,
+    telegram,
   };
 }
 
@@ -534,6 +550,42 @@ async function handleSlashCommand(
       console.log(`${c.green}✓ Session history cleared.${c.reset}\n`);
       return 'CLEARED';
 
+    case '/context': {
+      const budget = sys.router.getEffectiveBudget('general');
+      const codingBudget = sys.router.getEffectiveBudget('coding');
+      const historyTokens = Math.ceil(_history.reduce((a, m) => a + m.content.length, 0) / 4);
+      const pct = Math.round((historyTokens / budget.effectiveSmartBudget) * 100);
+      console.log(`\n${c.bold}Context Smart-Zone Telemetry:${c.reset}`);
+      console.log(`  • Active Model (general): ${c.cyan}${budget.providerId}/${budget.modelId}${c.reset} (smart budget: ${budget.effectiveSmartBudget} tok / window: ${budget.contextWindow} tok)`);
+      console.log(`  • Active Model (coding):  ${c.cyan}${codingBudget.providerId}/${codingBudget.modelId}${c.reset} (smart budget: ${codingBudget.effectiveSmartBudget} tok)`);
+      console.log(`  • History Size:           ${c.cyan}${_history.length} turns (~${historyTokens} tok, ${pct}% of smart budget)${c.reset}${pct > 100 ? ` ${c.red}⚠ DUMB-ZONE${c.reset}` : ''}\n`);
+      break;
+    }
+
+    case '/compact': {
+      if (_history.length < 2) {
+        console.log(`${c.yellow}Nothing to compact yet (${_history.length} turns in history).${c.reset}\n`);
+        break;
+      }
+      const existingIdx = _history.findIndex((m) => m.role === 'system' && m.content.startsWith(COMPACTION_HEADER));
+      const existingSummary = existingIdx >= 0
+        ? _history[existingIdx].content.replace(COMPACTION_HEADER, '').trim()
+        : undefined;
+      const toCompact = _history.filter((_, idx) => idx !== existingIdx);
+      const beforeTok = Math.ceil(toCompact.reduce((a, m) => a + m.content.length, 0) / 4);
+      console.log(`${c.dim}Compacting ${toCompact.length} turns (~${beforeTok} tokens)...${c.reset}`);
+      try {
+        const summary = await compactMessagesWithLLM(sys.router, toCompact, existingSummary, rest || undefined);
+        const afterTok = Math.ceil(summary.length / 4);
+        _history.length = 0;
+        _history.push({ role: 'system', content: `${COMPACTION_HEADER}\n${summary}` });
+        console.log(`${c.green}✓ Compacted ~${beforeTok} → ~${afterTok} tokens.${c.reset}\n`);
+      } catch (err) {
+        console.log(`${c.red}Compaction failed:${c.reset} ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+      break;
+    }
+
     // ── Long-Running Autonomous Background Research Engine ─────────────────
     case '/research':
     case '/bg': {
@@ -663,6 +715,10 @@ ${c.bold}Signature Agent Capabilities:${c.reset}
   ${c.brightCyan}/ask${c.reset}                      Launch interactive tabbed design decision form wizard
   ${c.yellow}/help${c.reset}                     Show this command guide
   ${c.yellow}/status${c.reset}                   Check system telemetry, LLM routing & memory stores
+  ${c.yellow}/context${c.reset}                  Show smart-zone token budget & history utilization
+  ${c.yellow}/compact [focus]${c.reset}          Intentionally compact history into a clean checkpoint
+  ${c.yellow}/jobs${c.reset}                     Inspect background job queue & pending tasks
+  ${c.yellow}/tg <msg>|status${c.reset}            Send a message or check Telegram bot status
   ${c.yellow}/clear${c.reset}                    Clear terminal screen and conversation history
   ${c.yellow}/read <path>${c.reset}              Inspect local files in the workspace
   ${c.yellow}/write <path> <text>${c.reset}      Create or overwrite local files
@@ -703,7 +759,69 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
         ? `${c.green}Active${c.reset} (${activeResearch.progress}% - ${activeResearch.currentStepTitle || 'Running'})`
         : `${c.dim}Idle (Ready for /research)${c.reset}`;
       console.log(`  • Background Research: ${researchStr}`);
+      console.log(`  • Background Job Queue: ${c.cyan}${sys.jobQueue.pendingCount()} pending${c.reset}`);
+      const tgStatus = sys.telegram.isConfigured() ? `${c.green}Active${c.reset}` : `${c.dim}Unconfigured${c.reset}`;
+      console.log(`  • Telegram Bot:        ${tgStatus}`);
       console.log(`  • Core Architecture:  ${c.cyan}Autonomous Agentic Pipeline v2.5.0${c.reset}\n`);
+      break;
+    }
+
+    case '/jobs': {
+      const pending = sys.jobQueue.listByStatus('pending');
+      const running = sys.jobQueue.listByStatus('running');
+      const failed = sys.jobQueue.listByStatus('failed', 5);
+      console.log(`\n${c.bold}Background Job Queue:${c.reset}`);
+      console.log(`  • Pending: ${c.cyan}${pending.length}${c.reset} | Running: ${c.yellow}${running.length}${c.reset}`);
+      if (pending.length > 0) {
+        console.log(`\n  ${c.underline}Upcoming Jobs:${c.reset}`);
+        for (const j of pending.slice(0, 5)) {
+          const due = new Date(j.runAt).toLocaleTimeString();
+          console.log(`  [${j.type}] ${j.id.slice(0, 8)} (due: ${due}, attempts: ${j.attempts}/${j.maxAttempts})`);
+        }
+      }
+      if (failed.length > 0) {
+        console.log(`\n  ${c.red}Recent Failed Jobs:${c.reset}`);
+        for (const j of failed) {
+          console.log(`  [${j.type}] ${j.id.slice(0, 8)}: ${j.lastError || 'Unknown error'}`);
+        }
+      }
+      console.log();
+      break;
+    }
+
+    case '/telegram':
+    case '/tg': {
+      if (!rest) {
+        console.log(`${c.yellow}Usage:${c.reset} /tg <message> | /tg status\n`);
+        break;
+      }
+      if (rest === 'status') {
+        if (!sys.telegram.isConfigured()) {
+          console.log(`\n${c.yellow}Telegram Bot is not configured.${c.reset}`);
+          console.log(`Set ${c.cyan}TELEGRAM_BOT_TOKEN${c.reset} and ${c.cyan}TELEGRAM_DEFAULT_CHAT_ID${c.reset} in .env\n`);
+          break;
+        }
+        const me = await sys.telegram.getMe();
+        if (me.ok && me.result) {
+          console.log(`\n${c.green}✓ Telegram Bot Connected:${c.reset}`);
+          console.log(`  • Bot: @${me.result.username || me.result.first_name} (ID: ${me.result.id})`);
+          console.log(`  • Default Chat ID: ${sys.telegram.getDefaultChatId() || 'Not set'}\n`);
+        } else {
+          console.log(`\n${c.red}✗ Telegram Connection Error:${c.reset} ${me.error}\n`);
+        }
+        break;
+      }
+      if (!sys.telegram.isConfigured()) {
+        console.log(`\n${c.yellow}Telegram Bot is not configured.${c.reset}`);
+        console.log(`Set ${c.cyan}TELEGRAM_BOT_TOKEN${c.reset} and ${c.cyan}TELEGRAM_DEFAULT_CHAT_ID${c.reset} in .env\n`);
+        break;
+      }
+      const res = await sys.telegram.sendMessage(rest);
+      if (res.ok) {
+        console.log(`\n${c.green}✓ Message dispatched to Telegram${c.reset} (ID: ${res.messageId})\n`);
+      } else {
+        console.log(`\n${c.red}✗ Failed to send:${c.reset} ${res.error}\n`);
+      }
       break;
     }
 

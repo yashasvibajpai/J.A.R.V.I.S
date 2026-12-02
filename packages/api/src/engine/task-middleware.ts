@@ -1,6 +1,9 @@
 import type { TaskStore, ReminderStore, CaptureStore, LLMProvider } from '@jarvis/shared';
-import type { Middleware } from './pipeline.js';
+import { recordInjectionChars, type Middleware } from './pipeline.js';
+import { classifyTask } from './SmartRouter.js';
+import { shouldInjectTasks } from './context-distill.js';
 import { parseTaskOutput } from './llm-output.js';
+import type { SQLiteJobQueue } from '../stores/SQLiteJobQueue.js';
 
 /**
  * Task Recall Middleware — runs BEFORE the LLM call.
@@ -11,6 +14,11 @@ export function taskRecallMiddleware(
   reminderStore: ReminderStore
 ): Middleware {
   return async (ctx, next) => {
+    const taskType = classifyTask(ctx.userMessage || '', ctx.messages);
+    if (!shouldInjectTasks(ctx.userMessage || '', taskType)) {
+      return await next();
+    }
+
     try {
       const openTasks = await taskStore.queryTasks({ status: 'pending' });
       const pendingReminders = await reminderStore.getPendingReminders();
@@ -37,6 +45,7 @@ export function taskRecallMiddleware(
 
         const sysIndex = ctx.messages.findIndex((m) => m.role === 'system');
         ctx.messages.splice(sysIndex + 1, 0, injection);
+        recordInjectionChars(ctx, 'tasks', injection.content.length);
       }
     } catch (err) {
       console.warn(`[task] recall failed: ${err}`);
@@ -58,7 +67,8 @@ export function taskExtractionMiddleware(
   taskStore: TaskStore,
   reminderStore: ReminderStore,
   captureStore: CaptureStore,
-  llm: LLMProvider
+  llm: LLMProvider,
+  jobQueue?: SQLiteJobQueue
 ): Middleware {
   return async (ctx, next) => {
     await next();
@@ -97,10 +107,17 @@ export function taskExtractionMiddleware(
               console.warn(`[task:bg] failed to complete task ${action.content}`);
             }
           } else if (action.type === 'reminder_create') {
-            await reminderStore.createReminder({
+            const created = await reminderStore.createReminder({
               description: action.content,
               completed: false
             });
+            if (jobQueue) {
+              jobQueue.enqueue({
+                type: 'reminder',
+                payload: { reminderId: created.id },
+                runAt: Date.now(),
+              });
+            }
             console.log(`[task:bg] created reminder: ${action.content}`);
           } else if (action.type === 'capture') {
             await captureStore.createCapture({
