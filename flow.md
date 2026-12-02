@@ -12,10 +12,10 @@ The J.A.R.V.I.S workspace is structured as a modular TypeScript monorepo managed
 ┌───────────────────────────────────────────────────────────────────────────────┐
 │                              CLIENT INTERFACES                                │
 │                                                                               │
-│   Next.js 15 PWA (`packages/web`)          OpenClaw Bridge (`skills/`)        │
-│   - Chat UI & Session Switcher             - WhatsApp / Telegram Channels     │
-│   - Voice Recorder (Web Audio API)         - OS Notification & Agent Hooks    │
-│   - Tool Confirmation Modals                                                  │
+│   Next.js 16 PWA (`packages/web`)          CLI & Telegram (`jarvis-cli.ts`)   │
+│   - Chat UI & Session Switcher             - Interactive REPL & Deep Research │
+│   - Voice Recorder (Web Audio API)         - `TelegramService` Notifications  │
+│   - Smart-Zone & Compact Controls                                             │
 └───────────────────────┬───────────────────────────────┬───────────────────────┘
                         │ HTTP / JSON / SSE             │ HTTP POST
                         ▼                               ▼
@@ -34,24 +34,24 @@ The J.A.R.V.I.S workspace is structured as a modular TypeScript monorepo managed
 ┌───────────────────────────────────────────────────────────────────────────────┐
 │                    UNIFIED PIPELINE ENGINE (`pipeline.ts`)                    │
 │                                                                               │
-│  [1. Observability] ──► [2. System Prompt] ──► [3. Tool Catalogue]           │
+│  [1. Observability] ──► [2. System Prompt] ──► [3. File / Question Prompts]  │
 │           ▲                                            │                      │
 │           │                                            ▼                      │
 │  [6. Memory Recall] ◄── [5. Profile Injection] ◄── [4. Google Calendar]       │
 │           │                                                                   │
 │           ▼                                                                   │
-│  [7. Knowledge RAG] ──► [8. Task Recall] ────► [9. GBrain Think]             │
+│  [7. Knowledge RAG] ──► [8. GBrain Think] ────► [9. Web Search & Tasks]      │
 │                                                        │                      │
 │                                                        ▼                      │
-│                                           [10. Token Truncation]              │
+│                                           [10. Context Compaction]            │
 │  ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ markLlmBoundary() ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─   │
 │  (SSE stream splits here: buildContext stops / runPostLlm runs post-LLM)     │
 │                                                        │                      │
 │                                                        ▼                      │
-│  [12. OpenClaw Tool] ◄── [11. SmartRouter LLM] ────────┘                     │
+│  [12. File Action]  ◄── [11. SmartRouter LLM] ─────────┘                     │
 │           │                                                                   │
 │           ▼                                                                   │
-│  [13. Memory Write*] ──► [14. Task Write*] ──► [15. Profile Write*]          │
+│  [13. Memory Write*] ──► [14. Task/Job Write*] ──► [15. Profile Write*]      │
 │                                                        │                      │
 │                                                        ▼                      │
 │                                           [16. GBrain Capture*]              │
@@ -64,13 +64,13 @@ The J.A.R.V.I.S workspace is structured as a modular TypeScript monorepo managed
 │       STORAGE LAYER (`data/`)         │ │      INTELLIGENCE & SERVICES        │
 │                                       │ │                                     │
 │ - SQLite WAL Databases:               │ │ - `SmartRouter` & Provider Registry │
-│   * `sessions.db`  (Chats & History)  │ │   (Gemini, Groq, Claude, OpenAI,    │
-│   * `memories.db`  (FTS5 Facts)       │ │    Ollama Local / Cloud)            │
-│   * `profiles.db`  (User Persona)     │ │ - `OpenClawBridge` (OS/Web CLI)     │
-│   * `tasks.db` & `reminders.db`       │ │ - `ObsidianCrawler` (Vault RAG)     │
-│   * `captures.db`  (Scratchpad)       │ │ - `Voicebox` (LuxTTS & STT engine)  │
-│   * `obsidian_sync.db` (Sync Hashes)  │ │ - Personality Cartridge (`.yaml`)   │
-│ - LanceDB (`knowledge.lance` vectors) │ │                                     │
+│   * `sessions.db`  (Chats & Compacts) │ │   (Gemini, Groq, Claude, OpenAI,    │
+│   * `memories.db`  (FTS5 Facts)       │ │    NIM, Ollama Local / Cloud)       │
+│   * `profiles.db`  (User Persona)     │ │ - `JobRunner` & `SQLiteJobQueue`    │
+│   * `tasks.db` & `reminders.db`       │ │ - `TelegramService` (Bot API)       │
+│   * `captures.db`  (Scratchpad)       │ │ - `ObsidianCrawler` & `ResearchPdf` │
+│   * `obsidian_sync.db` (Sync Hashes)  │ │ - `Voicebox` (LuxTTS & STT engine)  │
+│ - LanceDB (`knowledge.lance` vectors) │ │ - Personality Cartridge (`.yaml`)   │
 └───────────────────────────────────────┘ └─────────────────────────────────────┘
 ```
 
@@ -104,7 +104,7 @@ sequenceDiagram
     Router-->>Node: Initialized SmartRouter with scored profiles & limits
 
     Node->>Pipeline: Assemble Pipeline Middleware Chain
-    Note over Pipeline: Observability -> SystemPrompt -> ToolCatalogue -> Calendar -> Profile -> Memory -> Knowledge -> Task -> GBrain -> TokenTruncation -> LLM -> OpenClaw -> Extractions
+    Note over Pipeline: Observability -> SystemPrompt -> File/Question -> Calendar -> Profile -> Memory -> Knowledge -> GBrain -> WebSearch -> Task -> ContextCompaction -> LLM -> FileAction -> Extractions
 
     Node->>Server: app.listen(PORT, '0.0.0.0')
     Server-->>Node: Server ready on http://127.0.0.1:3001
@@ -281,19 +281,12 @@ Each middleware in `packages/api/src/engine/` performs a single, isolated respon
   4. **Dispatch**: Sends request to best available adapter (`OpenAICompatibleAdapter`, `AnthropicAdapter`, `OpenAIAdapter`, `OllamaAdapter`).
   5. **Circuit Breaker / Failover**: If the selected provider throws 429 or 5xx, trips cooldown timer and falls back to the next model in the registry.
 
-### 12. `openclawActionMiddleware`
-- **Location**: `engine/openclaw-middleware.ts`
-- **Execution**: Post-LLM Execution & Agency
+### 12. `fileActionMiddleware` & Background `JobRunner`
+- **Location**: `engine/file-middleware.ts`, `engine/JobRunner.ts`, `stores/SQLiteJobQueue.ts`
+- **Execution**: Post-LLM Execution & Async Job Queue
 - **Action**:
-  - Scans response for ````action` blocks or raw tool JSON.
-  - If tool is **Safe** (`web.search`, `file.read`):
-    - Invokes `OpenClawBridge.invokeTool(tool, params)`.
-    - Appends tool output to conversation messages.
-    - Triggers follow-up LLM completion (`chain.chat()`) so the assistant synthesizes the result.
-  - If tool is **Destructive** (`os.exec`, `file.write`, `message.send`):
-    - Pauses execution, removes action markdown from visible response.
-    - Sets `context.pendingAction = { id, tool, params, safetyTier: 'destructive' }`.
-    - Client UI displays an Interactive Confirmation Card with parameters.
+  - `fileActionMiddleware` parses file-write directives from the response and writes Markdown or compiles PDFs via `FileService` (`ResearchPdf` handles paginated research briefings).
+  - Reminders and scheduled jobs are enqueued in `SQLiteJobQueue` and executed with retry/backoff by `JobRunner`, optionally delivering notifications through `TelegramService`.
 
 ### 13. Post-LLM Extraction Middlewares (Write Path — Async Fire-and-Forget)
 
@@ -351,7 +344,7 @@ sequenceDiagram
     API-->>User: data: {"done": true, sessionId, metadata}
     API->>API: Persist full response to sessions.db
     API->>PostPipe: pipeline.runPostLlm(ctx) — non-blocking
-    Note over PostPipe: Schedules: OpenClaw → MemoryExtract → TaskExtract →<br/>ProfileExtract → GBrainCapture — all via setImmediate
+    Note over PostPipe: Schedules: FileAction → MemoryExtract → TaskExtract →<br/>ProfileExtract → GBrainCapture — all via setImmediate
 ```
 
 > [!NOTE]
@@ -365,38 +358,9 @@ data: {"done": true, "sessionId": "...", "metadata": {"memoriesRecalled": 3, "ra
 
 ---
 
-## 6. Action Confirmation & Security Flow
+## 6. Background Job Queue & Telegram Notifications (`JobRunner` / `TelegramService`)
 
-JARVIS enforces strict human-in-the-loop security for destructive operations (shell execution, filesystem modifications, messaging):
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as User (Web UI / Chat)
-    participant Engine as Pipeline Engine
-    participant ActionMW as OpenClaw Middleware
-    participant API as Express API (/api/actions/confirm)
-    participant Bridge as OpenClawBridge CLI
-
-    User->>Engine: "Send a WhatsApp to Alice saying I'm running late"
-    Engine->>Engine: LLM outputs ```action {"tool": "message.send", ...}```
-    Engine->>ActionMW: Detects destructive tool: 'message.send'
-    ActionMW-->>Engine: Halts execution, sets pendingAction in metadata
-    Engine-->>User: Returns response with metadata.pendingAction
-
-    Note over User: Web UI detects pendingAction & displays Confirmation Modal:
-    Note over User: "Tool: message.send | Target: Alice | Payload: I'm running late"
-
-    alt User Rejects
-        User->>User: Dismisses modal (No API call made)
-    else User Approves
-        User->>API: POST /api/actions/confirm { actionId, tool, params }
-        API->>Bridge: bridge.invokeTool('message.send', params)
-        Bridge->>Bridge: Runs `openclaw message send --target "Alice" ...`
-        Bridge-->>API: Returns execution stdout / status
-        API-->>User: Returns { status: 'executed', result: {...} }
-    end
-```
+Scheduled reminders and async jobs are persisted in `SQLiteJobQueue` and executed with retry/backoff by `JobRunner`. When configured, `TelegramService` delivers notifications and chunks messages over 4,000 characters.
 
 ---
 

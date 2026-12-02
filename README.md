@@ -11,7 +11,7 @@
 
 **Just A Rather Very Intelligent System**
 
-A local-first, privacy-respecting personal AI assistant built as a TypeScript monorepo. JARVIS routes intelligently across multiple LLM providers, remembers your preferences and facts across sessions, searches your Obsidian vault via semantic RAG, manages tasks and reminders, integrates with Google Calendar, executes tools through OpenClaw, and speaks with a dry British wit inspired by Paul Bettany's portrayal.
+A local-first, privacy-respecting personal AI assistant built as a TypeScript monorepo. JARVIS routes intelligently across multiple LLM providers, remembers your preferences and facts across sessions, searches your Obsidian vault via semantic RAG, manages tasks, reminders, and background jobs, integrates with Google Calendar and Telegram, runs deep research with native PDF briefings, and speaks with a dry British wit inspired by Paul Bettany's portrayal.
 
 ---
 
@@ -25,7 +25,7 @@ jarvis-monorepo/
 │   ├── shared/       # TypeScript interfaces — LLMProvider, MemoryStore, VectorStore, etc.
 │   ├── config/       # Personality cartridge (YAML) — edit a file, change the brain
 │   └── data/         # SQLite databases & LanceDB vectors (auto-created at runtime)
-├── skills/           # OpenClaw skill definitions (WhatsApp/Telegram bridge)
+├── skills/           # Bridge skill definitions (WhatsApp/Telegram)
 ├── docs/             # Architecture Decision Records (ADR-001 through ADR-003)
 ├── flow.md           # End-to-end execution flow with diagrams
 ├── decisions.md      # All architectural decisions in one place
@@ -256,33 +256,16 @@ JARVIS creates and compiles documents directly to disk without requiring externa
   "Generate an executive briefing on AI chips and save it to documents/chips.pdf"
   ```
 
-### 🌐 Native Real-Time Web Search (Zero OpenClaw Dependency)
+### 🌐 Native Real-Time Web Search
 
 - Queries **Google News RSS** for real-time news headlines, articles, and breaking events.
 - Queries **DuckDuckGo Instant Answer API** for zero-bot-challenge entity definitions.
 - Automatically upgrades to **Tavily** (`TAVILY_API_KEY`) or **Brave Search** (`BRAVE_API_KEY`) if present in `.env`.
 
-### 🔧 Tool Execution (OpenClaw)
+### ⚙️ Background Job Queue & Research PDF Export
 
-When [OpenClaw](https://openclaw.dev) is enabled, JARVIS can execute real actions:
-
-| Tool | Safety | Description |
-|---|---|---|
-| `web.search` | ✅ Safe (auto-exec) | Search the live web |
-| `file.read` | ✅ Safe (auto-exec) | Read file contents |
-| `file.write` | ⚠️ Destructive | Write files — requires confirmation |
-| `os.exec` | ⚠️ Destructive | Run shell commands — requires confirmation |
-| `message.send` | ⚠️ Destructive | Send WhatsApp/Telegram — requires confirmation |
-
-Destructive actions display a confirmation modal in the UI. Nothing dangerous runs without explicit approval.
-
-**Setup:**
-```bash
-# In packages/api/.env
-OPENCLAW_ENABLED=true
-OPENCLAW_GATEWAY_URL=http://localhost:18789
-OPENCLAW_GATEWAY_TOKEN=your_token
-```
+- **`SQLiteJobQueue` & `JobRunner`** — Durable SQLite-backed background job queue with retry/backoff and retention pruning for scheduled reminders and async jobs.
+- **`ResearchPdf`** — Compiles deep-research briefings and tables into paginated, styled multi-page PDF documents (`packages/api/src/services/ResearchPdf.ts`).
 
 ### 🗣️ Voice Interaction (Voicebox)
 
@@ -335,9 +318,9 @@ persona:
 
 Edit the file, restart the server, and JARVIS speaks differently.
 
-### 🌐 WhatsApp / Telegram Bridge
+### 🌐 Native Telegram Integration (`TelegramService`)
 
-The OpenClaw bridge skill (`skills/jarvis-bridge/SKILL.md`) routes inbound messages from any channel (WhatsApp, Telegram) through the full JARVIS pipeline — memory, personality, RAG, and all. Your mobile chat gets the same intelligence as the web UI.
+`TelegramService` (`packages/api/src/services/TelegramService.ts`) provides native Bot API integration for message delivery (with automatic 4,000-character chunking) and reminder/background notifications. Configure `TELEGRAM_BOT_TOKEN` and `TELEGRAM_DEFAULT_CHAT_ID` in `.env`, and use `/tg <msg>` or `/tg status` in the CLI.
 
 ---
 
