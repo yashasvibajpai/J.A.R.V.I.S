@@ -38,6 +38,7 @@ import { knowledgeMiddleware } from '../engine/knowledge-middleware.js';
 import { contextCompactionMiddleware, compactMessagesWithLLM, COMPACTION_HEADER } from '../engine/token-middleware.js';
 import { gbrainMiddleware } from '../engine/gbrain-middleware.js';
 import { gbrainExtractionMiddleware } from '../engine/gbrain-extraction-middleware.js';
+import { GBrainService } from '../services/GBrainService.js';
 import { filePromptMiddleware, fileActionMiddleware } from '../engine/file-middleware.js';
 import { questionPromptMiddleware } from '../engine/question-middleware.js';
 import { webSearchMiddleware } from '../engine/web-search-middleware.js';
@@ -160,12 +161,14 @@ export async function initJarvisSystem() {
   const fileService = new FileService();
 
   const researchStore = new SQLiteResearchStore(resolve(dataDir, 'research.db'));
+  const gbrainService = process.env.GBRAIN_ENABLED === 'true' ? new GBrainService() : undefined;
+
   const researchEngine = new ResearchEngine(
     researchStore,
     router,
     webSearch,
     process.env.JARVIS_RESEARCH_OUTPUT_DIR ? new FileService(process.env.JARVIS_RESEARCH_OUTPUT_DIR) : fileService,
-    { logFile: resolve(dataDir, 'research.log'), wakeWorker: () => wakeResearchWorker(researchStore, dataDir) }
+    { logFile: resolve(dataDir, 'research.log'), wakeWorker: () => wakeResearchWorker(researchStore, dataDir), gbrainService }
   );
   // Resume unfinished research independently of the REPL.
   researchEngine.start();
@@ -178,7 +181,7 @@ export async function initJarvisSystem() {
     .use(profileInjectionMiddleware(profileStore))
     .use(memoryRecallMiddleware(memoryStore))
     .use(knowledgeMiddleware(vectorStore, router))
-    .use(gbrainMiddleware(router))
+    .use(gbrainMiddleware(router, 2200, gbrainService))
     .use(webSearchMiddleware(webSearch, router))
     .use(taskRecallMiddleware(taskStore, reminderStore))
     .use(contextCompactionMiddleware({ router, llm: router, sessionStore }))
@@ -186,10 +189,10 @@ export async function initJarvisSystem() {
     .use(llmCallMiddleware(router))
     // Post-LLM:
     .use(fileActionMiddleware(fileService))
-    .use(memoryExtractionMiddleware(memoryStore, router))
+    .use(memoryExtractionMiddleware(memoryStore, router, gbrainService))
     .use(taskExtractionMiddleware(taskStore, reminderStore, captureStore, router, jobQueue))
     .use(profileExtractionMiddleware(profileStore, router))
-    .use(gbrainExtractionMiddleware());
+    .use(gbrainExtractionMiddleware(gbrainService));
 
   return {
     router,
@@ -203,6 +206,7 @@ export async function initJarvisSystem() {
     sessionStore,
     researchStore,
     researchEngine,
+    gbrainService,
     jobQueue,
     jobRunner,
     telegram,
@@ -688,6 +692,34 @@ async function handleSlashCommand(
       break;
     }
 
+    case '/brain': {
+      if (!sys.gbrainService) {
+        console.log(`${c.yellow}GBrain is disabled.${c.reset} Set ${c.cyan}GBRAIN_ENABLED=true${c.reset} in packages/api/.env.\n`);
+        break;
+      }
+      if (!rest) {
+        console.log(`${c.yellow}Usage:${c.reset} /brain <query> | /brain recall [entity] | /brain remember <fact>\n`);
+        break;
+      }
+      try {
+        if (rest.startsWith('recall')) {
+          const entity = rest.slice('recall'.length).trim() || undefined;
+          const out = await sys.gbrainService.recall(entity);
+          console.log(out ? `\n${out}\n` : `\n${c.dim}No matching facts in GBrain.${c.reset}\n`);
+        } else if (rest.startsWith('remember ')) {
+          const fact = rest.slice('remember '.length).trim();
+          await sys.gbrainService.remember(fact, { entity: 'user', provenance: 'jarvis-cli', contentOrigin: 'user_said' });
+          console.log(`${c.green}✓ Remembered in GBrain:${c.reset} ${fact}\n`);
+        } else {
+          const out = await sys.gbrainService.query(rest, { limit: 6, detail: 'low', tokenBudget: 1800 });
+          console.log(out ? `\n${out}\n` : `\n${c.dim}No matching pages or facts in GBrain.${c.reset}\n`);
+        }
+      } catch (err) {
+        console.log(`${c.red}GBrain error:${c.reset} ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+      break;
+    }
+
     case '/help':
       console.log(`
 ${c.bold}Signature Agent Capabilities:${c.reset}
@@ -725,6 +757,7 @@ ${c.bold}Signature Agent Capabilities:${c.reset}
   ${c.yellow}/pdf <filename> <text>${c.reset}    Compile a professional PDF document from markdown
   ${c.yellow}/search <query>${c.reset}           Run live web searches (Google News & DuckDuckGo)
   ${c.yellow}/rag <query>${c.reset}              Search your Obsidian Vault (LanceDB 768-dim vectors)
+  ${c.yellow}/brain <query>${c.reset}            Query GBrain knowledge graph (/brain recall, /brain remember)
   ${c.yellow}/exec <command>${c.reset}           Execute a shell command with interactive confirmation
   ${c.yellow}/exit${c.reset}                     Exit JARVIS CLI
 

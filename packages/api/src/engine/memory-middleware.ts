@@ -1,6 +1,7 @@
 import type { MemoryStore, LLMProvider } from '@jarvis/shared';
 import { recordInjectionChars, type Middleware } from './pipeline.js';
 import { parseMemoryOutput } from './llm-output.js';
+import type { GBrainService } from '../services/GBrainService.js';
 
 /**
  * Memory Recall Middleware — runs BEFORE the LLM call.
@@ -61,7 +62,8 @@ export function memoryRecallMiddleware(memoryStore: MemoryStore): Middleware {
  */
 export function memoryExtractionMiddleware(
   memoryStore: MemoryStore,
-  llm: LLMProvider
+  llm: LLMProvider,
+  gbrainService?: GBrainService
 ): Middleware {
   return async (ctx, next) => {
     await next(); // Let the LLM respond first; response is now set on ctx
@@ -102,6 +104,19 @@ export function memoryExtractionMiddleware(
             if (!isDuplicate) {
               await memoryStore.add(fact.content, fact.category);
               console.log(`[memory:bg] stored: [${fact.category}] ${fact.content}`);
+              if (gbrainService && process.env.GBRAIN_ENABLED === 'true') {
+                try {
+                  await gbrainService.remember(fact.content, {
+                    entity: 'user',
+                    kind: fact.category,
+                    provenance: 'jarvis-memory',
+                    contentOrigin: 'inferred',
+                  });
+                  console.log(`[memory:bg] mirrored to GBrain: [${fact.category}]`);
+                } catch (gbErr) {
+                  console.warn(`[memory:bg] GBrain remember failed (non-fatal): ${gbErr}`);
+                }
+              }
             }
           }
           console.log(`[memory:bg] extraction complete — ${facts.length} fact(s) processed`);

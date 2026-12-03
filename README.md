@@ -86,6 +86,7 @@ Start `pnpm dev` and open `http://localhost:3000`.
 | | `/pdf <file.pdf> <markdown>` | Compile a styled multi-page PDF directly from Markdown |
 | | `/search <query>` | Run a live web search (Google News RSS & DuckDuckGo) |
 | | `/rag <query>` | Search your Obsidian vault via LanceDB |
+| | `/brain <query>` | Query GBrain knowledge graph (`/brain recall`, `/brain remember`) |
 | | `/exec <command>` | Run a shell command (asks for confirmation first) |
 | **System & Messaging** | `/status` / `/jobs` | Inspect memory counts, routing, and background job queue |
 | | `/tg <msg>\|status` | Send a Telegram message or check bot status |
@@ -146,7 +147,7 @@ Enable only what you need in `packages/api/.env`:
 | **Google Calendar** | Injects today's upcoming events when relevant | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` |
 | **Telegram** | Bot notifications & `/tg` CLI messaging | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_DEFAULT_CHAT_ID` |
 | **Voicebox** | Browser mic speech-to-text & LuxTTS audio replies | `VOICEBOX_URL`, `VOICEBOX_PROFILE_ID` |
-| **GBrain** | Historical context synthesis & research capture | `GBRAIN_ENABLED=true` |
+| **GBrain** | Persistent MCP knowledge graph (`query`, `remember`, `recall`), research capture | `GBRAIN_ENABLED=true` |
 | **Personality** | Customize JARVIS's tone & rules via YAML | `CARTRIDGE_PATH` (default: `packages/config/jarvis-personality.yaml`) |
 
 <details>
@@ -156,7 +157,7 @@ Enable only what you need in `packages/api/.env`:
 - **Google Calendar:** Add `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (OAuth 2.0), then visit `http://localhost:3001/auth/google` in your browser.
 - **Telegram:** Create a bot via `@BotFather`, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_DEFAULT_CHAT_ID`.
 - **Voicebox:** Run Voicebox locally and set `VOICEBOX_URL=http://127.0.0.1:17493` and `VOICEBOX_PROFILE_ID`.
-- **GBrain:** Install `gbrain` CLI and set `GBRAIN_ENABLED=true`.
+- **GBrain:** Install `gbrain` CLI (`gbrain migrate --to postgres` recommended for concurrent access) and set `GBRAIN_ENABLED=true`. JARVIS connects over `gbrain serve` (MCP stdio), mirrors extracted facts via `remember`, and saves Deep Research briefings under `research/<date>-<slug>`.
 
 </details>
 
@@ -201,6 +202,7 @@ flowchart LR
 | `POST` | `/api/sessions/:id/compact` | Compact session history into a structured checkpoint |
 | `DELETE` | `/api/sessions/:id` | Delete a session |
 | `GET` | `/api/memories` / `/search?q=` | List or search stored memories |
+| `GET` | `/api/brain/query?q=` / `/recall` | Query GBrain knowledge graph or recall entity facts |
 | `GET` | `/api/profile` | Get the current user profile |
 | `GET` | `/api/tasks` / `/api/reminders` | List tasks and reminders |
 | `POST` | `/api/knowledge/sync` | Trigger Obsidian vault sync |
@@ -222,6 +224,7 @@ flowchart LR
 | [`docs/ADR-001.md`](docs/ADR-001.md) – [`ADR-003.md`](docs/ADR-003.md) | Monorepo, deployment, and async write-path ADRs |
 | [`docs/memory-explainer.md`](docs/memory-explainer.md) | How conversational memory & deduplication work |
 | [`docs/context-engineering-plan.md`](docs/context-engineering-plan.md) | Smart-zone budgeting, compaction, and distillation design |
+| [`docs/gbrain-integration-plan.md`](docs/gbrain-integration-plan.md) | Self-hosted GBrain MCP, `MEMORY_VERBS`, and feature plan |
 | [`docs/research-mode-plan.md`](docs/research-mode-plan.md) | Deep research engine architecture |
 | [`packages/api/.env.example`](packages/api/.env.example) | Full environment variable reference |
 

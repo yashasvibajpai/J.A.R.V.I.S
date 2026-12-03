@@ -37,6 +37,7 @@ import { observabilityMiddleware } from './engine/observability.js';
 import { WebSearchService } from './services/WebSearchService.js';
 import { webSearchMiddleware } from './engine/web-search-middleware.js';
 import { FileService } from './services/FileService.js';
+import { GBrainService } from './services/GBrainService.js';
 import { filePromptMiddleware, fileActionMiddleware } from './engine/file-middleware.js';
 import { questionPromptMiddleware } from './engine/question-middleware.js';
 
@@ -107,6 +108,11 @@ console.log('[init] ✓ WebSearchService active (Google News RSS + DDG)');
 const fileService = new FileService();
 console.log('[init] ✓ FileService active (Markdown & native PDF compilation)');
 
+const gbrainService = process.env.GBRAIN_ENABLED === 'true' ? new GBrainService() : undefined;
+if (gbrainService) {
+  console.log('[init] ✓ GBrainService active (persistent MCP stdio client)');
+}
+
 // Build the message pipeline
 // Pre-LLM steps: observe → system prompt → toolCatalogue → filePrompt → calendar → profile
 //                → memory → knowledgeRAG → gbrain → webSearch → taskRecall → tokenTruncation
@@ -122,7 +128,7 @@ const pipeline = new Pipeline()
   .use(profileInjectionMiddleware(profileStore))
   .use(memoryRecallMiddleware(memoryStore))
   .use(knowledgeMiddleware(vectorStore, chain))
-  .use(gbrainMiddleware(chain))
+  .use(gbrainMiddleware(chain, 2200, gbrainService))
   .use(webSearchMiddleware(webSearch, chain))
   .use(taskRecallMiddleware(taskStore, reminderStore))
   .use(contextCompactionMiddleware({ router: chain, llm: chain, sessionStore }))
@@ -131,10 +137,10 @@ const pipeline = new Pipeline()
   // Post-LLM steps:
   .use(fileActionMiddleware(fileService))
   // Fire-and-forget steps:
-  .use(memoryExtractionMiddleware(memoryStore, chain))
+  .use(memoryExtractionMiddleware(memoryStore, chain, gbrainService))
   .use(taskExtractionMiddleware(taskStore, reminderStore, captureStore, chain))
   .use(profileExtractionMiddleware(profileStore, chain))
-  .use(gbrainExtractionMiddleware());
+  .use(gbrainExtractionMiddleware(gbrainService));
 
 console.log('[init] ✓ Pipeline assembled: observe → systemPrompt → calendar → profile → memory → taskRecall → llmCall... etc');
 
@@ -444,6 +450,39 @@ app.get('/api/memories/search', async (req: Request, res: Response) => {
 app.delete('/api/memories/:id', async (req: Request, res: Response) => {
   await memoryStore.delete(req.params.id as string);
   res.json({ deleted: true });
+});
+
+app.get('/api/brain/query', async (req: Request, res: Response) => {
+  if (!gbrainService) {
+    res.status(503).json({ error: 'GBrain is disabled (GBRAIN_ENABLED != true)' });
+    return;
+  }
+  const query = (req.query.q as string) ?? '';
+  if (!query) {
+    res.status(400).json({ error: 'q query parameter is required' });
+    return;
+  }
+  try {
+    const result = await gbrainService.query(query, { limit: 6, detail: 'low', tokenBudget: 1800 });
+    res.json({ query, result });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.get('/api/brain/recall', async (req: Request, res: Response) => {
+  if (!gbrainService) {
+    res.status(503).json({ error: 'GBrain is disabled (GBRAIN_ENABLED != true)' });
+    return;
+  }
+  try {
+    const entity = (req.query.entity as string) || undefined;
+    const query = (req.query.q as string) || undefined;
+    const result = await gbrainService.recall(entity, query);
+    res.json({ entity, query, result });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 app.get('/api/profile', async (_req: Request, res: Response) => {

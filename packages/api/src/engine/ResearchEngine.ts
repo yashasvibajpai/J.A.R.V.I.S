@@ -7,6 +7,7 @@ import { isResearchPhase, type ResearchOutputCheck } from './ResearchModelOutput
 import type { Message } from '@jarvis/shared';
 import type { WebSearchService } from '../services/WebSearchService.js';
 import type { FileService } from '../services/FileService.js';
+import type { GBrainService } from '../services/GBrainService.js';
 import { ResearchSourceReader } from '../services/ResearchSourceReader.js';
 import { ResearchDocuments } from '../services/ResearchDocuments.js';
 import type { ResearchInstruction } from '../stores/ResearchWorkspace.js';
@@ -26,6 +27,17 @@ export interface ResearchEngineOptions {
   logFile?: string;
   sourceReader?: ResearchSourceReader;
   wakeWorker?: () => void;
+  gbrainService?: GBrainService;
+}
+
+export function buildResearchSlug(topic: string): string {
+  const slug = topic
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  const date = new Date().toISOString().slice(0, 10);
+  return `research/${date}-${slug || 'briefing'}`;
 }
 
 /**
@@ -49,6 +61,7 @@ export class ResearchEngine extends EventEmitter {
   readonly documents: ResearchDocuments;
   private readonly deep: DeepResearch;
   private readonly wakeWorker?: () => void;
+  private readonly gbrainService?: GBrainService;
 
   private timer: NodeJS.Timeout | null = null;
   private isProcessing = false;
@@ -69,6 +82,7 @@ export class ResearchEngine extends EventEmitter {
     this.tickIntervalMs = options?.tickIntervalMs ?? 3500;
     this.logPath = options?.logFile || resolve(process.cwd(), 'packages/data/research.log');
     this.wakeWorker = options?.wakeWorker;
+    this.gbrainService = options?.gbrainService;
     this.deep = new DeepResearch(store, searchService, options?.sourceReader ?? new ResearchSourceReader(), fileService);
     this.documents = new ResearchDocuments(store, fileService);
 
@@ -658,12 +672,24 @@ Preserve unresolved disagreements and label snippet-based evidence. Cite only su
   private captureToGBrain(topic: string, content: string): void {
     if (process.env.GBRAIN_ENABLED !== 'true') return;
 
+    const slug = buildResearchSlug(topic);
+    const payload = `---\ntype: research\ntitle: JARVIS Research - ${topic}\ntags: [research, jarvis-briefing]\n---\n\n${content}`;
+
+    if (this.gbrainService) {
+      this.gbrainService
+        .capture(payload, { slug, type: 'research' })
+        .then(() => this.log(`[gbrain] Captured research briefing (${slug})`))
+        .catch((err) => this.log(`[gbrain:warn] GBrain capture failed: ${err}`));
+      return;
+    }
+
     try {
-      const child = spawn('gbrain', ['capture', '--stdin'], { stdio: ['pipe', 'ignore', 'ignore'] });
+      const child = spawn('gbrain', ['capture', '--stdin', '--slug', slug, '--type', 'research'], {
+        stdio: ['pipe', 'ignore', 'ignore'],
+      });
       child.on('error', error => this.log(`[gbrain:warn] GBrain capture failed: ${error.message}`));
       child.stdin.on('error', error => this.log(`[gbrain:warn] GBrain input failed: ${error.message}`));
-      child.on('close', code => this.log(code === 0 ? '[gbrain] Captured research briefing' : `[gbrain:warn] Capture exited with code ${code}`));
-      const payload = `---\ntype: note\ntitle: JARVIS Research - ${topic}\ntags: [research, jarvis-briefing]\n---\n\n${content}`;
+      child.on('close', code => this.log(code === 0 ? `[gbrain] Captured research briefing (${slug})` : `[gbrain:warn] Capture exited with code ${code}`));
       child.stdin.write(payload);
       child.stdin.end();
     } catch (err) {

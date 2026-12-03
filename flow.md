@@ -261,10 +261,10 @@ Each middleware in `packages/api/src/engine/` performs a single, isolated respon
 - **Execution**: Pre-LLM
 - **Action**: Queries `tasks.db` for status `'pending'` (top 5) and `reminders.db` for pending reminders (top 3). Injects them as actionable system awareness.
 
-### 9. `gbrainMiddleware`
-- **Location**: `engine/gbrain-middleware.ts`
+### 9. `gbrainMiddleware` (`GBrainService` MCP Client)
+- **Location**: `engine/gbrain-middleware.ts` & `services/GBrainService.ts`
 - **Execution**: Pre-LLM
-- **Action**: If `GBRAIN_ENABLED=true`, spawns `gbrain think "<userMessage>"` CLI subprocess to synthesize historical knowledge across people, companies, and timeline events, injecting the synthesized output into context.
+- **Action**: If `GBRAIN_ENABLED=true`, queries GBrain over a persistent `gbrain serve` MCP stdio connection (`query` tool, with CLI `gbrain query --json` fallback), formats results via `formatGBrainToolResult()`, and distills oversized payloads via `distillColdContext()`. Extracted facts from `memoryExtractionMiddleware` are also mirrored to GBrain via `remember`, and Deep Research briefings are captured under structured `research/<date>-<slug>` slugs.
 
 ### 10. `contextCompactionMiddleware` (`tokenTruncationMiddleware` alias)
 - **Location**: `engine/token-middleware.ts`

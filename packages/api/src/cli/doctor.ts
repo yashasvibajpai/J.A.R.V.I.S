@@ -13,6 +13,7 @@
  */
 
 import { existsSync } from 'fs';
+import { spawn } from 'child_process';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -186,19 +187,63 @@ async function checkNodeVersion(): Promise<boolean> {
   return false;
 }
 
+function runGBrainStatus(): Promise<Record<string, any>> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn('gbrain', ['engine', 'status', '--json']);
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch {}
+      reject(new Error('gbrain engine status timed out after 5000ms'));
+    }, 5000);
+
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        reject(new Error(`gbrain exited with code ${code}${stderr ? `: ${stderr.trim()}` : ''}`));
+        return;
+      }
+      const jsonStart = stdout.indexOf('{');
+      if (jsonStart < 0) {
+        reject(new Error('gbrain engine status returned non-JSON output'));
+        return;
+      }
+      try {
+        resolvePromise(JSON.parse(stdout.slice(jsonStart)));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+}
+
 async function gbrainDoctor(): Promise<boolean> {
   if (process.env.GBRAIN_ENABLED !== 'true') {
     info('GBrain integration disabled (GBRAIN_ENABLED != true)');
     return true;
   }
-  const dataDir = getDataDir();
-  if (!existsSync(dataDir)) {
-    warn('Data directory does not exist. Reverting to embeddings');
+
+  try {
+    const status = await runGBrainStatus();
+    const engine = status.effective_engine || status.config_file_engine || 'unknown';
+    pass(`GBrain CLI reachable (engine: ${engine}, brain: ${status.brain_id || 'host'})`);
+    if (engine === 'pglite') {
+      warn('GBrain is on PGLite (single-writer lock). Consider `gbrain migrate --to postgres` for concurrent JARVIS + IDE access.');
+    }
+    if (status.pglite_lock?.held) {
+      warn('GBrain PGLite writer lock is currently held by another process');
+    }
+    return true;
+  } catch (err) {
+    fail(`GBrain enabled but unavailable: ${err instanceof Error ? err.message : String(err)}`);
     return false;
   }
-  pass('GBrain integration active');
-  contextualInsertionFunction(dataDir);
-  return true;
 }
 
 // ─── Run ────────────────────────────────────────────────────────────────────
