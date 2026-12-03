@@ -53,7 +53,7 @@ export function gbrainMiddleware(
     try {
       console.log(`[gbrain] Querying GBrain for query: "${ctx.userMessage}"`);
       let formatted = '';
-      if (gbrainService) {
+      if (gbrainService?.isReady()) {
         try {
           formatted = await gbrainService.query(ctx.userMessage, { limit: 5, detail: 'low', tokenBudget: 1500 });
         } catch (mcpErr) {
@@ -61,6 +61,7 @@ export function gbrainMiddleware(
           formatted = parseGBrainQueryOutput(await runGBrainQuery(ctx.userMessage));
         }
       } else {
+        gbrainService?.warmUp();
         formatted = parseGBrainQueryOutput(await runGBrainQuery(ctx.userMessage));
       }
 

@@ -112,10 +112,25 @@ export class GBrainService {
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private readonly customCaller?: GBrainToolCaller;
   private readonly rpcTimeoutMs: number;
+  private readonly initTimeoutMs: number;
 
-  constructor(options?: { toolCaller?: GBrainToolCaller; rpcTimeoutMs?: number }) {
+  constructor(options?: { toolCaller?: GBrainToolCaller; rpcTimeoutMs?: number; initTimeoutMs?: number }) {
     this.customCaller = options?.toolCaller;
     this.rpcTimeoutMs = options?.rpcTimeoutMs ?? 8000;
+    this.initTimeoutMs = options?.initTimeoutMs ?? 25000;
+  }
+
+  /** Returns true if the persistent MCP connection is warm and ready (or mocked). */
+  isReady(): boolean {
+    return Boolean(this.customCaller || (this.child && this.initialized));
+  }
+
+  /** Starts `gbrain serve` in the background without blocking the caller. */
+  warmUp(): void {
+    if (this.isReady() || this.initPromise) return;
+    this.ensureConnected().catch((err) => {
+      console.warn(`[gbrain] Background MCP warm-up failed (will use CLI fallback): ${err}`);
+    });
   }
 
   private async ensureConnected(): Promise<void> {
@@ -173,7 +188,7 @@ export class GBrainService {
         protocolVersion: '2024-11-05',
         capabilities: {},
         clientInfo: { name: 'jarvis', version: '1.0.0' },
-      });
+      }, this.initTimeoutMs);
       this.sendNotification('notifications/initialized', {});
       this.initialized = true;
     })().finally(() => {
@@ -188,7 +203,7 @@ export class GBrainService {
     this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
   }
 
-  private sendRpc(method: string, params: Record<string, unknown>): Promise<any> {
+  private sendRpc(method: string, params: Record<string, unknown>, timeoutMs = this.rpcTimeoutMs): Promise<any> {
     return new Promise((resolve, reject) => {
       if (!this.child) {
         reject(new Error('gbrain serve process is not running'));
@@ -197,8 +212,8 @@ export class GBrainService {
       const id = this.nextId++;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`gbrain MCP RPC '${method}' timed out after ${this.rpcTimeoutMs}ms`));
-      }, this.rpcTimeoutMs);
+        reject(new Error(`gbrain MCP RPC '${method}' timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');

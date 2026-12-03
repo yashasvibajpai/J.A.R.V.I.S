@@ -162,6 +162,7 @@ export async function initJarvisSystem() {
 
   const researchStore = new SQLiteResearchStore(resolve(dataDir, 'research.db'));
   const gbrainService = process.env.GBRAIN_ENABLED === 'true' ? new GBrainService() : undefined;
+  gbrainService?.warmUp();
 
   const researchEngine = new ResearchEngine(
     researchStore,

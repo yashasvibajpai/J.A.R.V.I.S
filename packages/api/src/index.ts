@@ -110,7 +110,8 @@ console.log('[init] ✓ FileService active (Markdown & native PDF compilation)')
 
 const gbrainService = process.env.GBRAIN_ENABLED === 'true' ? new GBrainService() : undefined;
 if (gbrainService) {
-  console.log('[init] ✓ GBrainService active (persistent MCP stdio client)');
+  gbrainService.warmUp();
+  console.log('[init] ✓ GBrainService active (warming persistent MCP stdio client)');
 }
 
 // Build the message pipeline
