@@ -41,7 +41,9 @@ import { gbrainExtractionMiddleware } from '../engine/gbrain-extraction-middlewa
 import { GBrainService } from '../services/GBrainService.js';
 import { filePromptMiddleware, fileActionMiddleware } from '../engine/file-middleware.js';
 import { questionPromptMiddleware } from '../engine/question-middleware.js';
+import { calendarMiddleware } from '../engine/calendar-middleware.js';
 import { webSearchMiddleware } from '../engine/web-search-middleware.js';
+import { CliVoiceSession } from '../voice/CliVoiceSession.js';
 import { WebSearchService } from '../services/WebSearchService.js';
 import { FileService } from '../services/FileService.js';
 import { SQLiteMemoryStore } from '../stores/SQLiteMemoryStore.js';
@@ -181,6 +183,7 @@ export async function initJarvisSystem() {
     .use(systemPromptMiddleware(baseSystemPrompt))
     .use(filePromptMiddleware())
     .use(questionPromptMiddleware())
+    .use(calendarMiddleware(profileStore))
     .use(profileInjectionMiddleware(profileStore))
     .use(memoryRecallMiddleware(memoryStore))
     .use(knowledgeMiddleware(vectorStore, router))
@@ -287,7 +290,8 @@ function printBanner() {
  */
 async function streamResponseWithReasoning(
   stream: AsyncGenerator<string>,
-  spinner: JarvisSpinner
+  spinner: JarvisSpinner,
+  onToken?: (chunk: string) => void
 ): Promise<string> {
   let streamStarted = false;
   let inThink = false;
@@ -308,6 +312,7 @@ async function streamResponseWithReasoning(
       streamStarted = true;
     }
     fullResponse += rawChunk;
+    onToken?.(rawChunk);
 
     let remaining = rawChunk;
     while (remaining.length > 0) {
@@ -365,11 +370,12 @@ async function streamResponseWithReasoning(
 
 // ─── Interactive REPL Loop ────────────────────────────────────────────────────
 
-async function runInteractiveRepl() {
+async function runInteractiveRepl(initialVoiceMode = false) {
   printBanner();
   const sys = await initJarvisSystem();
   const cliLogs = new CliLogManager();
   cliLogs.install();
+  const voice = new CliVoiceSession();
   const createInput = () => readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -377,6 +383,19 @@ async function runInteractiveRepl() {
   });
   let rl = createInput();
   let terminalViewOpen = false;
+
+  if (initialVoiceMode) {
+    try {
+      const caps = await voice.setEnabled(true);
+      if (caps?.reachable) {
+        console.log(`${c.green}🔊 Voice Mode active${c.reset} ${c.dim}(LuxTTS via ${caps.baseUrl}, ${caps.strategy})${c.reset}\n`);
+      } else {
+        console.log(`${c.yellow}🔊 Voice Mode enabled, but Voicebox is unreachable:${c.reset} ${c.dim}${caps?.error || 'Check VOICEBOX_URL'}${c.reset}\n`);
+      }
+    } catch (err) {
+      console.log(`${c.yellow}⚠ Could not enable Voice Mode:${c.reset} ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  }
 
   const session = sys.sessionStore.createSession('CLI Session');
   let history: Message[] = [];
@@ -402,7 +421,8 @@ async function runInteractiveRepl() {
   while (true) {
     let input = '';
     try {
-      input = await rl.question(`${c.cyan}${c.bold}jarvis${c.reset} ${c.gray}❯${c.reset} `);
+      const voiceBadge = voice.isEnabled() ? `${c.green}🔊 ${c.reset}` : '';
+      input = await rl.question(`${voiceBadge}${c.cyan}${c.bold}jarvis${c.reset} ${c.gray}❯${c.reset} `);
     } catch {
       break; // Ctrl+C / EOF
     }
@@ -418,6 +438,19 @@ async function runInteractiveRepl() {
       activeQuery = trimmed.slice(6).trim();
       queryEffort = 'high';
       console.log(`\n${c.magenta}🧠 Deep Reasoning Matrix Engaged${c.reset} ${c.dim}(reasoning_effort: high)${c.reset}\n`);
+    } else if (trimmed === '/mic') {
+      try {
+        const transcribed = await voice.recordAndTranscribe(rl);
+        if (!transcribed) {
+          console.log(`${c.yellow}No speech detected.${c.reset}\n`);
+          continue;
+        }
+        console.log(`${c.dim}You:${c.reset} ${transcribed}`);
+        activeQuery = transcribed;
+      } catch (err) {
+        console.log(`${c.red}Mic error:${c.reset} ${err instanceof Error ? err.message : String(err)}\n`);
+        continue;
+      }
     } else if (trimmed.startsWith('/')) {
       const dashboard = researchDashboardCommand(trimmed);
       const view = isResearchDocumentHelp(trimmed) ? showResearchDocumentHelp
@@ -438,7 +471,7 @@ async function runInteractiveRepl() {
       const handled = await handleSlashCommand(trimmed, sys, rl, history, {
         getReasoning: () => activeReasoningEffort,
         setReasoning: val => { activeReasoningEffort = val; },
-      }, cliLogs);
+      }, cliLogs, voice);
       if (handled === 'EXIT') break;
       if (handled === 'CLEARED') history = [];
       continue;
@@ -460,7 +493,13 @@ async function runInteractiveRepl() {
         queryEffort ? { reasoningEffort: queryEffort, taskHint: queryEffort === 'high' ? 'reasoning' : undefined } : undefined
       );
 
-      const fullResponse = await streamResponseWithReasoning(stream, spinner);
+      if (voice.isEnabled()) voice.beginTurn();
+      const fullResponse = await streamResponseWithReasoning(
+        stream,
+        spinner,
+        voice.isEnabled() ? (chunk) => voice.pushToken(chunk) : undefined
+      );
+      if (voice.isEnabled()) voice.endStream();
       cliLogs.endTurn();
 
       if (!cliLogs.isLiveMode()) {
@@ -469,7 +508,11 @@ async function runInteractiveRepl() {
         const budgetTag = budget
           ? ` ${c.dim}·${c.reset} ${budget.inDumbZone ? c.red : c.dim}Smart-Zone ${budget.utilizationPct}%${c.reset}`
           : '';
-        console.log(`${summaryLine}${budgetTag} ${c.dim}(/logs for trace)${c.reset}`);
+        const ttfaMs = voice.getLastTtfaMs();
+        const voiceTag = voice.isEnabled() && ttfaMs !== null
+          ? ` ${c.dim}·${c.reset} ${c.green}🔊 ${(ttfaMs / 1000).toFixed(2)}s TTFA${c.reset}`
+          : '';
+        console.log(`${summaryLine}${budgetTag}${voiceTag} ${c.dim}(/logs for trace)${c.reset}`);
         for (const f of faultLines) {
           console.log(f);
         }
@@ -484,6 +527,9 @@ async function runInteractiveRepl() {
         try {
           const payload = JSON.parse(questionMatch[1]);
           if (payload.questions && Array.isArray(payload.questions) && payload.questions.length > 0) {
+            if (voice.hasPendingAudio()) {
+              await voice.waitForPlayback(rl, `${c.dim}🔊 Speaking... press Enter to open form${c.reset}`);
+            }
             rl.pause();
             const decisions = await askUserQuestion(payload.questions);
             rl.resume();
@@ -509,7 +555,13 @@ async function runInteractiveRepl() {
                 queryEffort ? { reasoningEffort: queryEffort, taskHint: queryEffort === 'high' ? 'reasoning' : undefined } : undefined
               );
 
-              const followUpResponse = await streamResponseWithReasoning(followUpStream, followUpSpinner);
+              if (voice.isEnabled()) voice.beginTurn();
+              const followUpResponse = await streamResponseWithReasoning(
+                followUpStream,
+                followUpSpinner,
+                voice.isEnabled() ? (chunk) => voice.pushToken(chunk) : undefined
+              );
+              if (voice.isEnabled()) voice.endStream();
 
               history.push({ role: 'assistant', content: followUpResponse });
               sys.sessionStore.appendMessage(session.id, { role: 'user', content: decisionMsg });
@@ -521,7 +573,9 @@ async function runInteractiveRepl() {
               if (followUpCtx.metadata.fileCreated) {
                 const f = followUpCtx.metadata.fileCreated as any;
                 console.log(`${c.green}✓ ${f.type === 'pdf' ? 'PDF compiled' : 'File saved'}:${c.reset} ${c.cyan}${f.path}${c.reset} (${(f.size / 1024).toFixed(1)} KB)\n`);
+                voice.speakNotice(`Saved ${basename(f.path)}.`);
               }
+              await voice.waitForPlayback(rl, `${c.dim}🔊 Speaking... press Enter to skip${c.reset}`);
               continue;
             }
           }
@@ -531,9 +585,9 @@ async function runInteractiveRepl() {
       }
 
       // Update Session & History
-      history.push({ role: 'user', content: trimmed });
+      history.push({ role: 'user', content: activeQuery });
       history.push({ role: 'assistant', content: fullResponse });
-      sys.sessionStore.appendMessage(session.id, { role: 'user', content: trimmed });
+      sys.sessionStore.appendMessage(session.id, { role: 'user', content: activeQuery });
       sys.sessionStore.appendMessage(session.id, { role: 'assistant', content: fullResponse });
 
       // Run post-LLM extraction & file/PDF creation asynchronously
@@ -543,15 +597,20 @@ async function runInteractiveRepl() {
       if (ctx.metadata.fileCreated) {
         const f = ctx.metadata.fileCreated as any;
         console.log(`${c.green}✓ ${f.type === 'pdf' ? 'PDF compiled' : 'File saved'}:${c.reset} ${c.cyan}${f.path}${c.reset} (${(f.size / 1024).toFixed(1)} KB)\n`);
+        voice.speakNotice(`Saved ${basename(f.path)}.`);
       }
 
+      await voice.waitForPlayback(rl, `${c.dim}🔊 Speaking... press Enter to skip${c.reset}`);
+
     } catch (err: any) {
+      voice.stop();
       cliLogs.endTurn();
       spinner.stop(true);
       console.log(`\n${c.red}✖ Error:${c.reset} ${err.message}\n`);
     }
   }
 
+  voice.stop();
   cliLogs.uninstall();
   clearInterval(researchNotifications);
   rl.close();
@@ -570,7 +629,8 @@ async function handleSlashCommand(
     getReasoning: () => 'low' | 'medium' | 'high' | undefined;
     setReasoning: (val: 'low' | 'medium' | 'high' | undefined) => void;
   },
-  cliLogs?: CliLogManager
+  cliLogs?: CliLogManager,
+  voice?: CliVoiceSession
 ): Promise<string | void> {
   const [cmd, ...args] = cmdLine.split(' ');
   const rest = args.join(' ').trim();
@@ -779,6 +839,60 @@ async function handleSlashCommand(
       break;
     }
 
+    case '/voice': {
+      const session = voice ?? new CliVoiceSession();
+      const parts = rest.split(/\s+/).filter(Boolean);
+      const sub = (parts[0] || '').toLowerCase();
+
+      if (sub === 'status') {
+        const caps = await session.refreshStatus();
+        console.log(`\n${c.bold}Voice Mode Telemetry:${c.reset}`);
+        console.log(`  • Voice Mode:   ${session.isEnabled() ? `${c.green}ON${c.reset}` : `${c.dim}OFF${c.reset}`}`);
+        console.log(`  • Voicebox URL: ${c.cyan}${caps.baseUrl || '(not configured)'}${c.reset}`);
+        console.log(`  • Reachable:    ${caps.reachable ? `${c.green}Yes${c.reset}` : `${c.red}No${c.reset} ${c.dim}(${caps.error || 'offline'})${c.reset}`}`);
+        console.log(`  • Profile ID:   ${c.cyan}${session.voicebox.getProfileId() || '(missing)'}${c.reset}`);
+        console.log(`  • Engine:       ${c.cyan}${session.voicebox.getEngine()}${c.reset} (${caps.strategy})`);
+        const ttfa = session.getLastTtfaMs();
+        if (ttfa !== null) {
+          console.log(`  • Last TTFA:    ${c.cyan}${(ttfa / 1000).toFixed(2)}s${c.reset}`);
+        }
+        console.log();
+        break;
+      }
+
+      if (sub === 'test') {
+        const sample = parts.slice(1).join(' ').trim() || 'Voice calibration complete. All systems are online, sir.';
+        if (!session.voicebox.isConfigured()) {
+          console.log(`${c.red}✖ Voicebox is not configured.${c.reset} Set VOICEBOX_USE_LOCAL=true and VOICEBOX_PROFILE_ID in .env.\n`);
+          break;
+        }
+        const wasEnabled = session.isEnabled();
+        if (!wasEnabled) await session.setEnabled(true);
+        console.log(`${c.dim}Synthesizing test phrase via LuxTTS...${c.reset}`);
+        session.speakNotice(sample);
+        await session.waitForPlayback(rl, `${c.dim}🔊 Speaking test... press Enter to skip${c.reset}`);
+        if (!wasEnabled) await session.setEnabled(false);
+        break;
+      }
+
+      const targetState = sub === 'on' ? true : sub === 'off' ? false : !session.isEnabled();
+      try {
+        const caps = await session.setEnabled(targetState);
+        if (targetState) {
+          if (caps?.reachable) {
+            console.log(`${c.green}🔊 Voice Mode ON${c.reset} ${c.dim}(LuxTTS via ${caps.baseUrl}, ${caps.strategy})${c.reset}\n`);
+          } else {
+            console.log(`${c.yellow}🔊 Voice Mode ON (Voicebox unreachable):${c.reset} ${c.dim}${caps?.error || 'Check local server'}${c.reset}\n`);
+          }
+        } else {
+          console.log(`${c.dim}🔇 Voice Mode OFF.${c.reset}\n`);
+        }
+      } catch (err) {
+        console.log(`${c.red}Voice Mode error:${c.reset} ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+      break;
+    }
+
     case '/help':
       console.log(`
 ${c.bold}Signature Agent Capabilities:${c.reset}
@@ -804,6 +918,8 @@ ${c.bold}Signature Agent Capabilities:${c.reset}
   ${c.magenta}/deep <query>${c.reset}              Run query with deep analytical investigation and maximum reasoning
   ${c.magenta}/btw <question>${c.reset}           Ephemeral side question in a floating card (leaves main context clean)
   ${c.brightCyan}/ask${c.reset}                      Launch interactive tabbed design decision form wizard
+  ${c.brightCyan}/voice [on|off|status|test]${c.reset} Toggle streaming LuxTTS voice playback (or --voice on startup)
+  ${c.brightCyan}/mic${c.reset}                      Record voice prompt via mic and transcribe via Voicebox
   ${c.yellow}/help${c.reset}                     Show this command guide
   ${c.yellow}/status${c.reset}                   Check system telemetry, LLM routing & memory stores
   ${c.yellow}/context${c.reset}                  Show smart-zone token budget & history utilization
@@ -855,6 +971,10 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
       console.log(`  • Background Job Queue: ${c.cyan}${sys.jobQueue.pendingCount()} pending${c.reset}`);
       const tgStatus = sys.telegram.isConfigured() ? `${c.green}Active${c.reset}` : `${c.dim}Unconfigured${c.reset}`;
       console.log(`  • Telegram Bot:        ${tgStatus}`);
+      const voiceStatus = voice?.isEnabled()
+        ? `${c.green}ON${c.reset} (${voice.voicebox.getEngine()}, ${voice.voicebox.getStrategy()})`
+        : `${c.dim}OFF (/voice to enable)${c.reset}`;
+      console.log(`  • Voice Mode:          ${voiceStatus}`);
       console.log(`  • Core Architecture:  ${c.cyan}Autonomous Agentic Pipeline v2.5.0${c.reset}\n`);
       break;
     }
@@ -1236,8 +1356,17 @@ function renderProgressBar(pct: number): string {
 
 // ─── One-Shot Execution Mode ──────────────────────────────────────────────────
 
-async function runOneShot(prompt: string) {
+async function runOneShot(prompt: string, voiceMode = false) {
   const sys = await initJarvisSystem();
+  const voice = new CliVoiceSession();
+  if (voiceMode) {
+    try {
+      await voice.setEnabled(true);
+    } catch (err) {
+      console.warn(`${c.yellow}Voice Mode disabled:${c.reset} ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   const spinner = new JarvisSpinner();
   spinner.start();
   let streamStarted = false;
@@ -1247,6 +1376,7 @@ async function runOneShot(prompt: string) {
     const stream = sys.router.stream(ctx.messages);
     let fullResponse = '';
 
+    if (voice.isEnabled()) voice.beginTurn();
     for await (const chunk of stream) {
       if (!streamStarted) {
         spinner.stop(true);
@@ -1254,7 +1384,9 @@ async function runOneShot(prompt: string) {
       }
       fullResponse += chunk;
       process.stdout.write(chunk);
+      if (voice.isEnabled()) voice.pushToken(chunk);
     }
+    if (voice.isEnabled()) voice.endStream();
     if (!streamStarted) spinner.stop(true);
     process.stdout.write('\n');
 
@@ -1264,8 +1396,14 @@ async function runOneShot(prompt: string) {
     if (ctx.metadata.fileCreated) {
       const f = ctx.metadata.fileCreated as any;
       console.log(`\n${c.green}✓ ${f.type === 'pdf' ? 'PDF compiled' : 'File saved'}:${c.reset} ${c.cyan}${f.path}${c.reset} (${(f.size / 1024).toFixed(1)} KB)`);
+      voice.speakNotice(`Saved ${basename(f.path)}.`);
+    }
+
+    if (voice.isEnabled()) {
+      await voice.waitForPlayback();
     }
   } catch (err: any) {
+    voice.stop();
     spinner.stop(true);
     console.error(`\n${c.red}Error:${c.reset} ${err.message}`);
     process.exit(1);
@@ -1275,11 +1413,15 @@ async function runOneShot(prompt: string) {
 // ─── Main Dispatcher ──────────────────────────────────────────────────────────
 
 async function main() {
-  const args = process.argv.slice(2);
-  if (args[0] === '--research-worker' && args[1]) {
-    await runResearchWorker(args[1]);
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === '--research-worker' && rawArgs[1]) {
+    await runResearchWorker(rawArgs[1]);
     return;
   }
+
+  const voiceMode = rawArgs.includes('--voice');
+  const args = rawArgs.filter((a) => a !== '--voice');
+
   if (args.length > 0) {
     const fullInput = args.join(' ').trim();
     if (fullInput.startsWith('/')) {
@@ -1298,9 +1440,9 @@ async function main() {
       rl.close();
       process.exit(0);
     }
-    await runOneShot(fullInput);
+    await runOneShot(fullInput, voiceMode);
   } else {
-    await runInteractiveRepl();
+    await runInteractiveRepl(voiceMode);
   }
 }
 
