@@ -501,3 +501,279 @@ async function fallbackNonTtyQuestion(questions: QuestionTab[]): Promise<Record<
   }
   return result;
 }
+
+// ─── ANSI Markdown Rendering ──────────────────────────────────────────────────
+
+/**
+ * Formats inline Markdown (**bold**, *italic*, `code`, [label](url)) into ANSI escape sequences.
+ */
+export function formatInlineMarkdown(line: string): string {
+  // Protect inline code spans first so * inside `code` isn't treated as italics
+  const codeTokens: string[] = [];
+  let out = line.replace(/`([^`]+)`/g, (_m, code) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`${c.cyan}\`${code}\`${c.reset}`);
+    return `\x00CODE${idx}\x00`;
+  });
+
+  // Markdown links: [text](url) -> bold text + dim (url)
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, `${c.underline}${c.brightCyan}$1${c.reset} ${c.dim}($2)${c.reset}`);
+  // Bold (**text** or __text__)
+  out = out.replace(/\*\*([^*]+)\*\*/g, `${c.bold}$1${c.reset}`);
+  out = out.replace(/__([^_]+)__/g, `${c.bold}$1${c.reset}`);
+  // Italic (*text* or _text_) — avoid matching snake_case or bullet markers
+  out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,!?;:)]|$)/g, `$1${c.italic}$2${c.reset}`);
+  out = out.replace(/(^|[\s(])_([^_\n]+)_(?=[\s.,!?;:)]|$)/g, `$1${c.italic}$2${c.reset}`);
+
+  // Restore inline code tokens
+  out = out.replace(/\x00CODE(\d+)\x00/g, (_m, idx) => codeTokens[Number(idx)] ?? '');
+  return out;
+}
+
+/**
+ * Stateful line-by-line Markdown-to-ANSI renderer for streaming & static output.
+ */
+export class MarkdownStreamRenderer {
+  private buffer = '';
+  private inCodeBlock = false;
+  private codeLang = '';
+
+  push(chunk: string): string {
+    this.buffer += chunk;
+    let output = '';
+    let nlIdx: number;
+    while ((nlIdx = this.buffer.indexOf('\n')) !== -1) {
+      const line = this.buffer.slice(0, nlIdx);
+      this.buffer = this.buffer.slice(nlIdx + 1);
+      output += this.renderLine(line) + '\n';
+    }
+    return output;
+  }
+
+  flush(): string {
+    if (!this.buffer) return '';
+    const line = this.buffer;
+    this.buffer = '';
+    const rendered = this.renderLine(line);
+    if (this.inCodeBlock) {
+      this.inCodeBlock = false;
+      return rendered + c.reset;
+    }
+    return rendered;
+  }
+
+  private renderLine(line: string): string {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      if (!this.inCodeBlock) {
+        this.inCodeBlock = true;
+        this.codeLang = trimmed.slice(3).trim();
+        const label = this.codeLang ? ` ${this.codeLang} ` : '';
+        return `${c.dim}┌──${label}${'─'.repeat(Math.max(4, 36 - label.length))}${c.reset}`;
+      }
+      this.inCodeBlock = false;
+      this.codeLang = '';
+      return `${c.dim}└${'─'.repeat(39)}${c.reset}`;
+    }
+
+    if (this.inCodeBlock) {
+      return `${c.dim}│${c.reset} ${c.cyan}${line}${c.reset}`;
+    }
+
+    // Headings
+    const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      return `${c.bold}${c.brightCyan}${formatInlineMarkdown(headingMatch[2])}${c.reset}`;
+    }
+
+    // Horizontal rule
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      return `${c.dim}${'─'.repeat(48)}${c.reset}`;
+    }
+
+    // Bullet lists
+    const bulletMatch = line.match(/^(\s*)[-*]\s+(.+)$/);
+    if (bulletMatch) {
+      return `${bulletMatch[1]}${c.cyan}•${c.reset} ${formatInlineMarkdown(bulletMatch[2])}`;
+    }
+
+    return formatInlineMarkdown(line);
+  }
+}
+
+export function renderMarkdownToAnsi(markdown: string): string {
+  const renderer = new MarkdownStreamRenderer();
+  return renderer.push(markdown) + renderer.flush();
+}
+
+// ─── CLI Log Compressor & Fault Highlighter ───────────────────────────────────
+
+export interface CliLogEntry {
+  level: 'info' | 'warn' | 'error';
+  tag: string;
+  message: string;
+  timestamp: number;
+  isBackground: boolean;
+}
+
+const INTERNAL_LOG_RE = /^\[([a-z0-9:_-]+)\]\s*(.*)$/i;
+const FAULT_KEYWORDS_RE = /\b(failed|error|mismatch|timed out|unavailable|exited with code|missing)\b/i;
+
+/**
+ * Intercepts internal subsystem logs (`[gbrain]`, `[memory]`, `[router]`, `[lancedb]`, etc.)
+ * during interactive CLI sessions so they compress into a single icon-coded summary line,
+ * highlight real faults in red, and keep background extraction logs off the active prompt.
+ */
+export class CliLogManager {
+  private originalLog = console.log;
+  private originalWarn = console.warn;
+  private originalError = console.error;
+  private installed = false;
+  private inTurn = false;
+  private liveMode = false;
+
+  private currentTurnLogs: CliLogEntry[] = [];
+  private lastTurnLogs: CliLogEntry[] = [];
+  private bgLogs: CliLogEntry[] = [];
+  private turnStartTime = 0;
+
+  install(): void {
+    if (this.installed) return;
+    this.installed = true;
+
+    console.log = (...args: any[]) => this.handle('info', args);
+    console.warn = (...args: any[]) => this.handle('warn', args);
+    console.error = (...args: any[]) => this.handle('error', args);
+  }
+
+  uninstall(): void {
+    if (!this.installed) return;
+    this.installed = false;
+    console.log = this.originalLog;
+    console.warn = this.originalWarn;
+    console.error = this.originalError;
+  }
+
+  setLiveMode(enabled: boolean): void {
+    this.liveMode = enabled;
+  }
+
+  isLiveMode(): boolean {
+    return this.liveMode;
+  }
+
+  beginTurn(): void {
+    this.inTurn = true;
+    this.currentTurnLogs = [];
+    this.turnStartTime = Date.now();
+  }
+
+  endTurn(): void {
+    this.inTurn = false;
+    this.lastTurnLogs = [...this.currentTurnLogs];
+  }
+
+  getLastTurnLogs(): CliLogEntry[] {
+    return this.lastTurnLogs;
+  }
+
+  getBackgroundLogs(): CliLogEntry[] {
+    return this.bgLogs;
+  }
+
+  /**
+   * Formats a compact, icon-coded status summary + separate red fault lines
+   * for the current turn.
+   */
+  formatTurnSummary(): { summaryLine: string; faultLines: string[] } {
+    const elapsedSec = ((Date.now() - this.turnStartTime) / 1000).toFixed(1);
+    const badges: string[] = [];
+    const seen = new Set<string>();
+    const faults: CliLogEntry[] = [];
+
+    for (const entry of this.currentTurnLogs) {
+      if (entry.level === 'error' || (entry.level === 'warn' && FAULT_KEYWORDS_RE.test(entry.message))) {
+        faults.push(entry);
+        continue;
+      }
+
+      if (entry.tag === 'profile' && !seen.has('profile')) {
+        seen.add('profile');
+        badges.push(`${c.dim}⚡ profile${c.reset}`);
+      } else if (entry.tag === 'memory' && !seen.has('memory')) {
+        seen.add('memory');
+        const m = entry.message.match(/recalled\s+(\d+)/i);
+        badges.push(`${c.dim}🧠 ${m ? `${m[1]} mem` : 'memory'}${c.reset}`);
+      } else if (entry.tag === 'knowledge' && !seen.has('knowledge') && entry.message.includes('injected')) {
+        seen.add('knowledge');
+        badges.push(`${c.dim}📚 vault${c.reset}`);
+      } else if (entry.tag === 'gbrain' && !seen.has('gbrain') && entry.message.includes('injected')) {
+        seen.add('gbrain');
+        badges.push(`${c.dim}🕸 gbrain${c.reset}`);
+      } else if (entry.tag === 'web-search' && !seen.has('web') && entry.message.includes('Injected')) {
+        seen.add('web');
+        badges.push(`${c.dim}🌐 web${c.reset}`);
+      } else if (entry.tag === 'tokens' && !seen.has('tokens') && entry.message.includes('Compacted')) {
+        seen.add('tokens');
+        badges.push(`${c.cyan}🗜 compacted${c.reset}`);
+      } else if (entry.tag === 'router') {
+        const streamMatch = entry.message.match(/streaming via ([^\s]+)/i);
+        if (streamMatch) {
+          seen.add('router');
+          badges.push(`${c.cyan}🔀 ${streamMatch[1]}${c.reset}`);
+        }
+      }
+    }
+
+    const summaryLine = badges.length > 0
+      ? `${badges.join(` ${c.dim}·${c.reset} `)} ${c.dim}(${elapsedSec}s)${c.reset}`
+      : `${c.dim}⏱ ${elapsedSec}s${c.reset}`;
+
+    const faultLines = faults.map(
+      (f) => `${c.red}✖ [${f.tag}] ${f.message}${c.reset}`
+    );
+
+    return { summaryLine, faultLines };
+  }
+
+  private handle(level: 'info' | 'warn' | 'error', args: any[]): void {
+    const text = args.map((a) => (typeof a === 'string' ? a : String(a))).join(' ').trim();
+    const match = text.match(INTERNAL_LOG_RE);
+
+    // Non-tagged UI output (banners, user prompts, JARVIS replies) passes straight through
+    if (!match) {
+      const fn = level === 'error' ? this.originalError : level === 'warn' ? this.originalWarn : this.originalLog;
+      fn(...args);
+      return;
+    }
+
+    const tag = match[1].toLowerCase();
+    const message = match[2];
+    const isBg = tag.endsWith(':bg') || !this.inTurn;
+
+    const entry: CliLogEntry = {
+      level,
+      tag,
+      message,
+      timestamp: Date.now(),
+      isBackground: isBg,
+    };
+
+    if (isBg) {
+      this.bgLogs.push(entry);
+      if (this.bgLogs.length > 100) this.bgLogs.shift();
+      if (this.liveMode) {
+        const fn = level === 'error' ? this.originalError : level === 'warn' ? this.originalWarn : this.originalLog;
+        fn(...args);
+      }
+      return;
+    }
+
+    this.currentTurnLogs.push(entry);
+
+    if (this.liveMode) {
+      const fn = level === 'error' ? this.originalError : level === 'warn' ? this.originalWarn : this.originalLog;
+      fn(...args);
+    }
+  }
+}

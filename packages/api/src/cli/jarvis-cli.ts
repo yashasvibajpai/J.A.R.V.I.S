@@ -69,6 +69,8 @@ import {
   renderEphemeralAside,
   askUserQuestion,
   JARVIS_TIPS,
+  MarkdownStreamRenderer,
+  CliLogManager,
   type QuestionTab,
 } from './terminal-ui.js';
 
@@ -291,6 +293,14 @@ async function streamResponseWithReasoning(
   let inThink = false;
   let jarvisHeaderPrinted = false;
   let fullResponse = '';
+  const md = new MarkdownStreamRenderer();
+
+  const printHeader = () => {
+    if (!jarvisHeaderPrinted) {
+      process.stdout.write(`\n${c.cyan}${c.bold}JARVIS${c.reset}\n${c.dim}${'─'.repeat(40)}${c.reset}\n`);
+      jarvisHeaderPrinted = true;
+    }
+  };
 
   for await (const rawChunk of stream) {
     if (!streamStarted) {
@@ -306,21 +316,19 @@ async function streamResponseWithReasoning(
         if (thinkIndex !== -1) {
           const before = remaining.slice(0, thinkIndex);
           if (before) {
-            if (!jarvisHeaderPrinted) {
-              process.stdout.write(`\n${c.cyan}${c.bold}JARVIS:${c.reset}\n`);
-              jarvisHeaderPrinted = true;
-            }
-            process.stdout.write(before);
+            printHeader();
+            const rendered = md.push(before);
+            if (rendered) process.stdout.write(rendered);
           }
+          const flushed = md.flush();
+          if (flushed) process.stdout.write(flushed);
           inThink = true;
           process.stdout.write(`\n${c.magenta}🧠 Deliberative Reasoning Matrix:${c.reset}\n${c.dim}`);
           remaining = remaining.slice(thinkIndex + 7);
         } else {
-          if (!jarvisHeaderPrinted) {
-            process.stdout.write(`\n${c.cyan}${c.bold}JARVIS:${c.reset}\n`);
-            jarvisHeaderPrinted = true;
-          }
-          process.stdout.write(remaining);
+          printHeader();
+          const rendered = md.push(remaining);
+          if (rendered) process.stdout.write(rendered);
           remaining = '';
         }
       } else {
@@ -329,8 +337,8 @@ async function streamResponseWithReasoning(
           const thinkText = remaining.slice(0, closeIndex);
           process.stdout.write(thinkText);
           inThink = false;
-          process.stdout.write(`${c.reset}\n\n${c.cyan}${c.bold}JARVIS:${c.reset}\n`);
-          jarvisHeaderPrinted = true;
+          process.stdout.write(`${c.reset}\n`);
+          printHeader();
           remaining = remaining.slice(closeIndex + 8);
         } else {
           process.stdout.write(remaining);
@@ -339,6 +347,9 @@ async function streamResponseWithReasoning(
       }
     }
   }
+
+  const tail = md.flush();
+  if (tail) process.stdout.write(tail);
 
   if (inThink) {
     process.stdout.write(`${c.reset}\n`);
@@ -357,6 +368,8 @@ async function streamResponseWithReasoning(
 async function runInteractiveRepl() {
   printBanner();
   const sys = await initJarvisSystem();
+  const cliLogs = new CliLogManager();
+  cliLogs.install();
   const createInput = () => readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -425,13 +438,14 @@ async function runInteractiveRepl() {
       const handled = await handleSlashCommand(trimmed, sys, rl, history, {
         getReasoning: () => activeReasoningEffort,
         setReasoning: val => { activeReasoningEffort = val; },
-      });
+      }, cliLogs);
       if (handled === 'EXIT') break;
       if (handled === 'CLEARED') history = [];
       continue;
     }
 
     // ── Run Query Through Pipeline with Marvel Spinner ───────────────────────
+    cliLogs.beginTurn();
     const spinner = new JarvisSpinner(
       queryEffort === 'high' ? 'Engaging deep deliberative reasoning matrix...' : undefined
     );
@@ -447,6 +461,20 @@ async function runInteractiveRepl() {
       );
 
       const fullResponse = await streamResponseWithReasoning(stream, spinner);
+      cliLogs.endTurn();
+
+      if (!cliLogs.isLiveMode()) {
+        const { summaryLine, faultLines } = cliLogs.formatTurnSummary();
+        const budget = ctx.metadata.contextBudget;
+        const budgetTag = budget
+          ? ` ${c.dim}·${c.reset} ${budget.inDumbZone ? c.red : c.dim}Smart-Zone ${budget.utilizationPct}%${c.reset}`
+          : '';
+        console.log(`${summaryLine}${budgetTag} ${c.dim}(/logs for trace)${c.reset}`);
+        for (const f of faultLines) {
+          console.log(f);
+        }
+        console.log();
+      }
 
       // ── Interactive Tabbed Question Form (AskUserQuestion) ──────────────────
       const questionRegex = /```ask_question\s*\n([\s\S]*?)\n```/;
@@ -518,11 +546,13 @@ async function runInteractiveRepl() {
       }
 
     } catch (err: any) {
+      cliLogs.endTurn();
       spinner.stop(true);
-      console.log(`\n${c.red}Error:${c.reset} ${err.message}\n`);
+      console.log(`\n${c.red}✖ Error:${c.reset} ${err.message}\n`);
     }
   }
 
+  cliLogs.uninstall();
   clearInterval(researchNotifications);
   rl.close();
   console.log(`\n${c.gray}Good day, sir.${c.reset}`);
@@ -539,7 +569,8 @@ async function handleSlashCommand(
   reasoningControls?: {
     getReasoning: () => 'low' | 'medium' | 'high' | undefined;
     setReasoning: (val: 'low' | 'medium' | 'high' | undefined) => void;
-  }
+  },
+  cliLogs?: CliLogManager
 ): Promise<string | void> {
   const [cmd, ...args] = cmdLine.split(' ');
   const rest = args.join(' ').trim();
@@ -721,6 +752,33 @@ async function handleSlashCommand(
       break;
     }
 
+    case '/logs': {
+      if (!cliLogs) {
+        console.log(`${c.dim}Log manager unavailable in non-interactive mode.${c.reset}\n`);
+        break;
+      }
+      const sub = rest.toLowerCase();
+      if (sub === 'live') {
+        cliLogs.setLiveMode(!cliLogs.isLiveMode());
+        console.log(`${c.cyan}Live logs:${c.reset} ${cliLogs.isLiveMode() ? `${c.green}ON (verbose)${c.reset}` : `${c.dim}OFF (compressed)${c.reset}`}\n`);
+        break;
+      }
+      const entries = sub === 'bg' ? cliLogs.getBackgroundLogs() : cliLogs.getLastTurnLogs();
+      const label = sub === 'bg' ? 'Background Extraction Logs' : 'Last Turn Trace';
+      console.log(`\n${c.bold}${label}:${c.reset}`);
+      if (entries.length === 0) {
+        console.log(`  ${c.dim}(no logs recorded yet)${c.reset}\n`);
+        break;
+      }
+      for (const e of entries) {
+        const time = new Date(e.timestamp).toLocaleTimeString();
+        const color = e.level === 'error' ? c.red : e.level === 'warn' ? c.yellow : c.dim;
+        console.log(`  ${c.dim}${time}${c.reset} ${color}[${e.tag}] ${e.message}${c.reset}`);
+      }
+      console.log();
+      break;
+    }
+
     case '/help':
       console.log(`
 ${c.bold}Signature Agent Capabilities:${c.reset}
@@ -750,6 +808,7 @@ ${c.bold}Signature Agent Capabilities:${c.reset}
   ${c.yellow}/status${c.reset}                   Check system telemetry, LLM routing & memory stores
   ${c.yellow}/context${c.reset}                  Show smart-zone token budget & history utilization
   ${c.yellow}/compact [focus]${c.reset}          Intentionally compact history into a clean checkpoint
+  ${c.yellow}/logs [bg|live]${c.reset}           Inspect compressed turn trace, background logs, or toggle live mode
   ${c.yellow}/jobs${c.reset}                     Inspect background job queue & pending tasks
   ${c.yellow}/tg <msg>|status${c.reset}            Send a message or check Telegram bot status
   ${c.yellow}/clear${c.reset}                    Clear terminal screen and conversation history
