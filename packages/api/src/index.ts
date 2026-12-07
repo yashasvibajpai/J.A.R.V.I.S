@@ -724,6 +724,52 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`  GET  /api/profile/history — profile versions`);
   console.log(`  GET  /health             — health check`);
   console.log(`─────────────────────────────────────────────────\n`);
+
+  if (telegram.isConfigured() && telegram.hasDefaultChat() && process.env.TELEGRAM_POLLING_ENABLED !== 'false') {
+    let telegramSessionId: string | null =
+      sessionStore.getAllSessions().find((s) => s.title === 'Telegram Chat')?.id ?? null;
+
+    const getOrCreateTelegramSession = () => {
+      if (telegramSessionId && sessionStore.getSession(telegramSessionId)) {
+        return telegramSessionId;
+      }
+      const created = sessionStore.createSession('Telegram Chat');
+      telegramSessionId = created.id;
+      return created.id;
+    };
+
+    telegram.startPolling(async ({ chatId, text }) => {
+      if (text === '/start' || text === '/help') {
+        await telegram.sendMessage(
+          'JARVIS online. Send any message to chat, or /new to start a fresh session.',
+          { chatId }
+        );
+        return;
+      }
+      if (text === '/new' || text === '/reset') {
+        const created = sessionStore.createSession('Telegram Chat');
+        telegramSessionId = created.id;
+        await telegram.sendMessage('Fresh Telegram session started.', { chatId });
+        return;
+      }
+
+      const sid = getOrCreateTelegramSession();
+      await telegram.sendChatAction(chatId, 'typing');
+      const history = sessionStore.getEffectiveHistory(sid).messages;
+      sessionStore.appendMessage(sid, { role: 'user', content: text });
+
+      try {
+        const result = await pipeline.run(text, history, sid);
+        const reply = result.response?.trim() || 'No response generated.';
+        sessionStore.appendMessage(sid, { role: 'assistant', content: reply });
+        await telegram.sendMessage(reply, { chatId });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await telegram.sendMessage(`Error: ${msg}`, { chatId });
+      }
+    });
+    console.log(`[init] ✓ Telegram two-way polling active (chatId: ${telegram.getDefaultChatId()})`);
+  }
 });
 
 export default app;

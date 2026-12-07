@@ -155,7 +155,7 @@ Enable only what you need in `packages/api/.env`:
 
 - **Obsidian RAG:** Set `OBSIDIAN_VAULT_PATH=/path/to/vault`, then run `curl -X POST http://localhost:3001/api/knowledge/sync`.
 - **Google Calendar:** Add `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (OAuth 2.0), then visit `http://localhost:3001/auth/google` in your browser.
-- **Telegram:** Create a bot via `@BotFather`, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_DEFAULT_CHAT_ID`.
+- **Telegram:** Create a bot via `@BotFather`, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_DEFAULT_CHAT_ID`. When the API server (`pnpm dev`) is running, JARVIS automatically starts a private `getUpdates` polling loop locked to your `TELEGRAM_DEFAULT_CHAT_ID` so you can chat two-way from your phone (`/new` starts a fresh session; set `TELEGRAM_POLLING_ENABLED=false` to disable inbound polling).
 - **Voicebox:** Run Voicebox locally and set `VOICEBOX_URL=http://127.0.0.1:17493` and `VOICEBOX_PROFILE_ID`.
 - **GBrain:** Install `gbrain` CLI (`gbrain migrate --to postgres` recommended for concurrent access) and set `GBRAIN_ENABLED=true`. JARVIS connects over `gbrain serve` (MCP stdio), mirrors extracted facts via `remember`, and saves Deep Research briefings under `research/<date>-<slug>`.
 

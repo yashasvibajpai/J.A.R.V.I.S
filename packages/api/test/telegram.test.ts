@@ -91,4 +91,33 @@ test('TelegramService - Message Delivery & Chunking', async (t) => {
     assert.ok(requests[0].body.text.includes('🚨 *System Alert*'));
     assert.equal(requests[0].body.parse_mode, 'Markdown');
   });
+
+  await t.test('processUpdates enforces chat ID allowlist and advances offset', async () => {
+    const handled: Array<{ chatId: number; text: string }> = [];
+    const nextOffset = await service.processUpdates(
+      [
+        {
+          update_id: 10,
+          message: { message_id: 1, chat: { id: 111111, type: 'private' }, date: 0, text: 'Unauthorized' },
+        },
+        {
+          update_id: 11,
+          message: { message_id: 2, chat: { id: 999888, type: 'private' }, date: 0, text: '  Hello JARVIS  ' },
+        },
+      ],
+      async (msg) => {
+        handled.push({ chatId: msg.chatId, text: msg.text });
+      }
+    );
+
+    assert.equal(nextOffset, 12);
+    assert.deepEqual(handled, [{ chatId: 999888, text: 'Hello JARVIS' }]);
+  });
+
+  await t.test('startPolling fails closed when defaultChatId is missing', () => {
+    const noChat = new TelegramService({ botToken: 'fake-token-123' });
+    const stop = noChat.startPolling(async () => {});
+    assert.equal(typeof stop, 'function');
+    stop();
+  });
 });
