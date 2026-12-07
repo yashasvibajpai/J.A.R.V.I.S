@@ -7,6 +7,12 @@ import {
   MarkdownStreamRenderer,
   renderMarkdownToAnsi,
 } from '../src/cli/terminal-ui.js';
+import {
+  SLASH_COMMANDS,
+  matchSlashCommands,
+  formatSuggestionRow,
+  stripAnsi,
+} from '../src/cli/slash-autocomplete.js';
 
 test('formatInlineMarkdown renders bold, italic, and inline code without raw *why* markers', () => {
   const rendered = formatInlineMarkdown('As for *why* — **bold** and `const x = 1`');
@@ -67,4 +73,45 @@ test('CliLogManager compresses routine logs, highlights faults in red, and isola
   } finally {
     logs.uninstall();
   }
+});
+
+test('matchSlashCommands suggests matching commands on prefix, subcommand, and description', () => {
+  // Non-slash input returns no suggestions
+  assert.deepEqual(matchSlashCommands('hello'), []);
+
+  // Bare '/' returns primary commands
+  const bare = matchSlashCommands('/');
+  assert.ok(bare.length > 0);
+  assert.ok(bare.some((item) => item.cmd === '/research'));
+  assert.ok(bare.some((item) => item.cmd === '/voice'));
+
+  // Partial prefix '/res' prioritizes /research variants
+  const res = matchSlashCommands('/res');
+  assert.equal(res[0].cmd, '/research');
+  assert.ok(res.some((item) => item.cmd === '/research -d'));
+
+  // Subcommand / segment match '/dash' finds /research dashboard
+  const dash = matchSlashCommands('/dash');
+  assert.equal(dash[0].cmd, '/research dashboard');
+
+  // Typing freeform args after a command hides the dropdown
+  assert.deepEqual(matchSlashCommands('/research quantum batteries'), []);
+
+  // Typing space before subcommand still suggests matching subcommands
+  const sub = matchSlashCommands('/research st');
+  assert.ok(sub.some((item) => item.cmd === '/research status'));
+  assert.ok(sub.some((item) => item.cmd === '/research stop'));
+});
+
+test('formatSuggestionRow includes bracketed description and respects max width', () => {
+  const item = SLASH_COMMANDS.find((cItem) => cItem.cmd === '/research')!;
+  const row = formatSuggestionRow(item, true, 20, 90);
+  const plain = stripAnsi(row);
+
+  assert.match(plain, /\/research <topic>/);
+  assert.match(plain, /\[Start background research mission\]/);
+  assert.ok(plain.length <= 90);
+
+  const narrow = formatSuggestionRow(item, false, 20, 40);
+  assert.ok(stripAnsi(narrow).length <= 40);
 });

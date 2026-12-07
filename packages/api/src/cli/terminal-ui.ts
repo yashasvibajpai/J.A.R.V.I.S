@@ -251,6 +251,7 @@ export async function askUserQuestion(questions: QuestionTab[]): Promise<Record<
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(true);
     }
+    process.stdin.resume();
 
     let renderedLineCount = 0;
 
@@ -334,6 +335,7 @@ export async function askUserQuestion(questions: QuestionTab[]): Promise<Record<
       if (process.stdin.isTTY) {
         process.stdin.setRawMode(false);
       }
+      process.stdin.pause();
       process.stdout.write('\x1b[?25h'); // restore cursor
     };
 
@@ -396,6 +398,7 @@ export async function askUserQuestion(questions: QuestionTab[]): Promise<Record<
       if (process.stdin.isTTY) {
         process.stdin.setRawMode(true);
       }
+      process.stdin.resume();
       process.stdin.on('keypress', onKeypress);
       render();
     };

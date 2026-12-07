@@ -63,6 +63,7 @@ import type { Message } from '@jarvis/shared';
 import { researchState, researchUsageSummary, showResearchDashboard } from './research-dashboard.js';
 import { isResearchDocumentHelp, showResearchDocumentHelp } from './research-document-help.js';
 import { handleResearchWorkspaceCommand, printResearchText } from './research-workspace-cli.js';
+import { promptWithAutocomplete } from './slash-autocomplete.js';
 
 import {
   c,
@@ -399,6 +400,7 @@ async function runInteractiveRepl(initialVoiceMode = false) {
 
   const session = sys.sessionStore.createSession('CLI Session');
   let history: Message[] = [];
+  const inputHistory: string[] = [];
   let activeReasoningEffort: 'low' | 'medium' | 'high' | undefined = undefined;
 
   const notified = new Map((await sys.researchEngine.listMissions(100))
@@ -419,16 +421,21 @@ async function runInteractiveRepl(initialVoiceMode = false) {
   researchNotifications.unref();
 
   while (true) {
-    let input = '';
-    try {
-      const voiceBadge = voice.isEnabled() ? `${c.green}🔊 ${c.reset}` : '';
-      input = await rl.question(`${voiceBadge}${c.cyan}${c.bold}jarvis${c.reset} ${c.gray}❯${c.reset} `);
-    } catch {
+    const voiceBadge = voice.isEnabled() ? `${c.green}🔊 ${c.reset}` : '';
+    const promptLabel = `${voiceBadge}${c.cyan}${c.bold}jarvis${c.reset} ${c.gray}❯${c.reset} `;
+    rl.close();
+    const rawInput = await promptWithAutocomplete(promptLabel, inputHistory);
+    rl = createInput();
+    if (rawInput === null) {
       break; // Ctrl+C / EOF
     }
 
-    const trimmed = input.trim();
+    const trimmed = rawInput.trim();
     if (!trimmed) continue;
+    if (inputHistory[inputHistory.length - 1] !== trimmed) {
+      inputHistory.push(trimmed);
+      if (inputHistory.length > 200) inputHistory.shift();
+    }
 
     let activeQuery = trimmed;
     let queryEffort: 'low' | 'medium' | 'high' | undefined = activeReasoningEffort;
@@ -438,6 +445,26 @@ async function runInteractiveRepl(initialVoiceMode = false) {
       activeQuery = trimmed.slice(6).trim();
       queryEffort = 'high';
       console.log(`\n${c.magenta}🧠 Deep Reasoning Matrix Engaged${c.reset} ${c.dim}(reasoning_effort: high)${c.reset}\n`);
+    } else if (trimmed === '/ask' || trimmed.startsWith('/ask ')) {
+      let askTopic = trimmed.slice(4).trim();
+      if (!askTopic) {
+        askTopic = (await rl.question(`${c.brightCyan}What should JARVIS clarify & plan?${c.reset} ${c.dim}(or type "demo"):${c.reset} `)).trim();
+      }
+      if (!askTopic) continue;
+
+      if (askTopic.toLowerCase() === 'demo') {
+        rl.close();
+        const demoRl = createInput();
+        try {
+          await handleSlashCommand('/ask', sys, demoRl, history, undefined, cliLogs, voice);
+        } finally {
+          demoRl.close();
+          rl = createInput();
+        }
+        continue;
+      }
+
+      activeQuery = `Before answering or implementing, ask me 1 to 3 concise clarifying questions using an \`\`\`ask_question block so I can choose my preferences first.\n\nRequest: ${askTopic}`;
     } else if (trimmed === '/mic') {
       try {
         const transcribed = await voice.recordAndTranscribe(rl);
@@ -530,9 +557,13 @@ async function runInteractiveRepl(initialVoiceMode = false) {
             if (voice.hasPendingAudio()) {
               await voice.waitForPlayback(rl, `${c.dim}🔊 Speaking... press Enter to open form${c.reset}`);
             }
-            rl.pause();
-            const decisions = await askUserQuestion(payload.questions);
-            rl.resume();
+            rl.close();
+            let decisions: Record<string, string | string[]> = {};
+            try {
+              decisions = await askUserQuestion(payload.questions);
+            } finally {
+              rl = createInput();
+            }
 
             if (Object.keys(decisions).length > 0) {
               let decisionMsg = 'I have submitted the following design decisions:\n';
