@@ -2,11 +2,18 @@
 
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 
+export interface ImageAttachment {
+  mimeType: string;
+  dataBase64: string;
+}
+
 export interface Message {
   role: Role;
   content: string;
   name?: string;
   timestamp?: string;
+  /** Transient image attachments (used by Roam mode; never persisted to session history) */
+  images?: ImageAttachment[];
 }
 
 // ─── LLM Configuration ──────────────────────────────────────────────────────
@@ -45,6 +52,7 @@ export interface LLMOptions {
 export interface LLMCapabilities {
   supportsTools: boolean;
   supportsStreaming: boolean;
+  supportsVision?: boolean;
   contextWindow: number;
   providerId: string;
   modelId: string;

@@ -59,6 +59,8 @@ import { SQLiteJobQueue } from '../stores/SQLiteJobQueue.js';
 import { TelegramService } from '../services/TelegramService.js';
 import { ResearchEngine } from '../engine/ResearchEngine.js';
 import { JobRunner, reminderHandler } from '../engine/JobRunner.js';
+import { RoamController, parseRoamInput } from '../engine/RoamEngine.js';
+import { RoamDesktopClient } from '../services/RoamDesktopClient.js';
 import type { Message } from '@jarvis/shared';
 import { researchState, researchUsageSummary, showResearchDashboard } from './research-dashboard.js';
 import { isResearchDocumentHelp, showResearchDocumentHelp } from './research-document-help.js';
@@ -377,6 +379,97 @@ async function runInteractiveRepl(initialVoiceMode = false) {
   const cliLogs = new CliLogManager();
   cliLogs.install();
   const voice = new CliVoiceSession();
+  const roam = new RoamController({ router: sys.router });
+  const roamDesktop = new RoamDesktopClient();
+  let targetClickTimer: ReturnType<typeof setTimeout> | null = null;
+  let roamTurnInFlight = false;
+
+  const runRoamTurn = async (mode: 'ask' | 'next', question?: string) => {
+    if (roamTurnInFlight) return;
+    roamTurnInFlight = true;
+    if (targetClickTimer) {
+      clearTimeout(targetClickTimer);
+      targetClickTimer = null;
+    }
+    if (voice.isEnabled()) voice.stop();
+    const spinner = new JarvisSpinner('Grounding Roam step...');
+    spinner.start();
+    try {
+      let snapshot = null;
+      if (roamDesktop.isAvailable()) {
+        snapshot = await roamDesktop.capture();
+        await roamDesktop.setState('thinking', 'Analyzing screen...').catch(() => {});
+      }
+
+      const step = mode === 'next'
+        ? await roam.next(snapshot)
+        : await roam.ask(question || 'Describe what is on screen', snapshot);
+      spinner.stop(true);
+
+      if (roamDesktop.isAvailable()) {
+        await roamDesktop.showOverlay(step).catch(() => {});
+      }
+      if (voice.isEnabled() && step.caption) {
+        voice.speakNotice(step.caption);
+      }
+
+      console.log(`\n${c.cyan}${c.bold}JARVIS (Roam):${c.reset} ${step.caption}`);
+      if (step.highlight) {
+        const r = step.highlight.screenRect;
+        console.log(`  ${c.dim}Target: [${step.highlight.label}] @ (${r.x}, ${r.y}, ${r.width}×${r.height})${c.reset}`);
+      }
+      if (step.annotations && step.annotations.length > 0) {
+        console.log(`  ${c.dim}Annotations: ${step.annotations.length} ink mark(s)${c.reset}`);
+      }
+      console.log(`  ${c.dim}State: ${step.state}${step.abstainedReason ? ` (${step.abstainedReason})` : ''}${c.reset}\n`);
+    } catch (err: any) {
+      spinner.stop(true);
+      if (roamDesktop.isAvailable()) {
+        await roamDesktop.setState('idle', 'Ready. Ask about anything on your screen.').catch(() => {});
+      }
+      console.log(`${c.red}✖ Roam error:${c.reset} ${err.message}\n`);
+    } finally {
+      roamTurnInFlight = false;
+    }
+  };
+
+  roamDesktop.on('ask', ({ question }) => {
+    if (!roam.isActive()) roam.enter();
+    if (question?.trim()) void runRoamTurn('ask', question.trim());
+  });
+  roamDesktop.on('next', () => {
+    if (roam.isActive()) void runRoamTurn('next');
+  });
+  roamDesktop.on('target_clicked', () => {
+    if (!roam.isActive() || roamTurnInFlight) return;
+    if (targetClickTimer) clearTimeout(targetClickTimer);
+    targetClickTimer = setTimeout(() => {
+      targetClickTimer = null;
+      if (roam.isActive()) void runRoamTurn('next');
+    }, 350);
+  });
+  roamDesktop.on('stop', () => {
+    if (targetClickTimer) {
+      clearTimeout(targetClickTimer);
+      targetClickTimer = null;
+    }
+    if (voice.isEnabled()) voice.stop();
+    roam.stopCurrentTurn();
+    void roamDesktop.clearOverlay().catch(() => {});
+  });
+  roamDesktop.on('exit', () => {
+    if (targetClickTimer) {
+      clearTimeout(targetClickTimer);
+      targetClickTimer = null;
+    }
+    if (voice.isEnabled()) voice.stop();
+    roam.exit();
+    void roamDesktop.exit().catch(() => {});
+  });
+  roamDesktop.on('window_invalidated', () => {
+    roam.stopCurrentTurn();
+    console.log(`\n${c.yellow}⚠ Selected window changed or closed — highlight cleared.${c.reset}`);
+  });
   const createInput = () => readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -435,6 +528,75 @@ async function runInteractiveRepl(initialVoiceMode = false) {
     if (inputHistory[inputHistory.length - 1] !== trimmed) {
       inputHistory.push(trimmed);
       if (inputHistory.length > 200) inputHistory.shift();
+    }
+
+    // ── Roam Mode Dispatch (/roam, "JARVIS, let's roam", or active Roam turns) ─
+    const roamCmd = parseRoamInput(trimmed, roam.isActive());
+    if (roamCmd) {
+      if (roamCmd.kind === 'enter') {
+        roam.enter();
+        const st = roam.getStatus();
+        if (roamDesktop.isAvailable()) {
+          await roamDesktop.setState('idle', 'All displays ready. Ask about anything on your screen.').catch(() => {});
+          console.log(`\n${c.cyan}${c.bold}Roam Mode Active${c.reset} ${c.dim}(all screens · HUD orb online · model: ${st.targetModel})${c.reset}`);
+        } else {
+          console.log(`\n${c.cyan}${c.bold}Roam Mode Active${c.reset} ${c.dim}(read-only · in-memory · model: ${st.targetModel})${c.reset}`);
+        }
+        console.log(`  ${c.dim}Ask a question, or type${c.reset} ${c.yellow}/roam status${c.reset}${c.dim},${c.reset} ${c.yellow}/roam pick${c.reset}${c.dim},${c.reset} ${c.yellow}/roam next${c.reset}${c.dim},${c.reset} ${c.yellow}/roam stop${c.reset}${c.dim},${c.reset} ${c.yellow}/roam off${c.reset}\n`);
+        continue;
+      }
+      if (roamCmd.kind === 'pick') {
+        if (!roamDesktop.isAvailable()) {
+          console.log(`${c.yellow}Desktop companion not available — using text mode.${c.reset}\n`);
+          continue;
+        }
+        const picked = await roamDesktop.pickWindow().catch(() => ({ cancelled: true }));
+        if (!picked.cancelled && 'windowTitle' in picked && picked.windowTitle) {
+          console.log(`${c.cyan}✓ Roam scope:${c.reset} ${picked.windowTitle}\n`);
+        } else {
+          console.log(`${c.dim}Scope unchanged.${c.reset}\n`);
+        }
+        continue;
+      }
+      if (roamCmd.kind === 'status') {
+        const st = roam.getStatus();
+        const desktopSt = roamDesktop.isAvailable() ? await roamDesktop.status().catch(() => null) : null;
+        console.log(`\n${c.bold}Roam Status:${c.reset}`);
+        console.log(`  • Active:       ${c.cyan}${st.active ? 'yes' : 'no'}${c.reset}`);
+        console.log(`  • Companion:    ${c.cyan}${roamDesktop.isAvailable() ? 'macOS JarvisRoam.app' : 'unavailable (text mode)'}${c.reset}`);
+        if (desktopSt) {
+          console.log(`  • Permissions:  Screen=${desktopSt.screenRecordingGranted ? 'ok' : 'needed'} · AX=${desktopSt.accessibilityGranted ? 'ok' : 'optional'}`);
+        }
+        console.log(`  • Window:       ${c.cyan}${desktopSt?.selectedWindow?.windowTitle ?? st.selectedWindow?.windowTitle ?? 'none (text fallback)'}${c.reset}`);
+        console.log(`  • Model Route:  ${c.cyan}${st.targetModel}${c.reset} (cloud vision: ${st.allowCloudVision ? 'approved' : 'off'})`);
+        console.log(`  • Steps:        ${c.cyan}${st.stepCount}${c.reset} (in-flight: ${st.inFlight})\n`);
+        continue;
+      }
+      if (roamCmd.kind === 'stop') {
+        roam.stopCurrentTurn();
+        await roamDesktop.clearOverlay().catch(() => {});
+        console.log(`${c.yellow}⏹ Roam turn cancelled and marks cleared.${c.reset}\n`);
+        continue;
+      }
+      if (roamCmd.kind === 'cloud') {
+        roam.setAllowCloudVision(roamCmd.enabled);
+        console.log(`${c.cyan}Roam cloud vision:${c.reset} ${roamCmd.enabled ? `${c.green}ON${c.reset}` : `${c.yellow}OFF (AX/text only)${c.reset}`}\n`);
+        continue;
+      }
+      if (roamCmd.kind === 'off') {
+        roam.exit();
+        await roamDesktop.exit().catch(() => {});
+        console.log(`${c.dim}✓ Exited Roam mode. Transient state cleared.${c.reset}\n`);
+        continue;
+      }
+
+      await runRoamTurn(roamCmd.kind === 'next' ? 'next' : 'ask', roamCmd.kind === 'question' ? roamCmd.question : undefined);
+      continue;
+    }
+
+    if (roam.isActive() && !trimmed.startsWith('/')) {
+      await runRoamTurn('ask', trimmed);
+      continue;
     }
 
     let activeQuery = trimmed;
@@ -642,6 +804,8 @@ async function runInteractiveRepl(initialVoiceMode = false) {
   }
 
   voice.stop();
+  roam.exit();
+  await roamDesktop.exit().catch(() => {});
   cliLogs.uninstall();
   clearInterval(researchNotifications);
   rl.close();
@@ -947,6 +1111,7 @@ ${c.bold}Signature Agent Capabilities:${c.reset}
   ${c.brightGreen}/research doc help${c.reset}        Open the tabbed guide to research document commands
   ${c.magenta}/reason [low|med|high|auto]${c.reset} Adjust reasoning effort & thinking token depth
   ${c.magenta}/deep <query>${c.reset}              Run query with deep analytical investigation and maximum reasoning
+  ${c.brightCyan}/roam [question|status|off]${c.reset} Enter read-only screen-guide mode ("JARVIS, let's roam")
   ${c.magenta}/btw <question>${c.reset}           Ephemeral side question in a floating card (leaves main context clean)
   ${c.brightCyan}/ask${c.reset}                      Launch interactive tabbed design decision form wizard
   ${c.brightCyan}/voice [on|off|status|test]${c.reset} Toggle streaming LuxTTS voice playback (or --voice on startup)

@@ -20,6 +20,7 @@ export class OpenAICompatibleAdapter implements LLMProvider {
   private providerId: string;
   private _contextWindow: number;
   private _supportsTools: boolean;
+  private _supportsVision: boolean;
   private extraHeaders: Record<string, string>;
   private embedModel?: string;
   private readonly chatParameters?: (options?: LLMOptions) => Record<string, unknown>;
@@ -31,6 +32,7 @@ export class OpenAICompatibleAdapter implements LLMProvider {
     providerId: string;
     contextWindow?: number;
     supportsTools?: boolean;
+    supportsVision?: boolean;
     extraHeaders?: Record<string, string>;
     embedModel?: string;
     chatParameters?: (options?: LLMOptions) => Record<string, unknown>;
@@ -44,6 +46,7 @@ export class OpenAICompatibleAdapter implements LLMProvider {
     this.providerId = opts.providerId;
     this._contextWindow = opts.contextWindow ?? 32_768;
     this._supportsTools = opts.supportsTools ?? false;
+    this._supportsVision = opts.supportsVision ?? false;
     this.extraHeaders = opts.extraHeaders ?? {};
     this.chatParameters = opts.chatParameters;
     if (opts.embedModel) {
@@ -69,10 +72,24 @@ export class OpenAICompatibleAdapter implements LLMProvider {
     const defaultMaxTokens = options?.reasoningEffort ? 8192 : 4096;
     const params: any = {
       model: this.model,
-      messages: messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      } as ChatCompletionMessageParam)),
+      messages: messages.map((m) => {
+        if (m.images && m.images.length > 0 && m.role === 'user') {
+          return {
+            role: 'user',
+            content: [
+              { type: 'text', text: m.content },
+              ...m.images.map((img) => ({
+                type: 'image_url',
+                image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` },
+              })),
+            ],
+          } as unknown as ChatCompletionMessageParam;
+        }
+        return {
+          role: m.role,
+          content: m.content,
+        } as ChatCompletionMessageParam;
+      }),
       temperature: options?.temperature ?? 0.7,
       max_tokens: options?.maxTokens ?? defaultMaxTokens,
       ...(options?.stopSequences ? { stop: options.stopSequences } : {}),
@@ -187,6 +204,7 @@ export class OpenAICompatibleAdapter implements LLMProvider {
     return {
       supportsTools: this._supportsTools,
       supportsStreaming: true,
+      supportsVision: this._supportsVision,
       contextWindow: this._contextWindow,
       providerId: this.providerId,
       modelId: this.model,

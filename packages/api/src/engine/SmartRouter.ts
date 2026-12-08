@@ -156,6 +156,8 @@ export interface ProviderProfile {
   preferredInputTokens?: number;
   /** Fraction of contextWindow considered the "smart zone" (default 0.40) */
   smartZoneRatio?: number;
+  /** Whether this model supports multimodal image input */
+  supportsVision?: boolean;
   excludeFromResearch?: boolean;
   researchPool?: {
     ranks: Partial<Record<ResearchPhase, number>>;
@@ -526,6 +528,34 @@ export class SmartRouter implements LLMProvider {
       smartZoneRatio: top.smartZoneRatio ?? 0.40,
       effectiveSmartBudget: computeEffectiveSmartBudget(top),
     };
+  }
+
+  /**
+   * Selects an eligible provider for Roam mode, respecting local vs cloud vision
+   * approval and `supportsVision` capabilities.
+   */
+  selectRoamProvider(opts?: {
+    allowCloudVision?: boolean;
+    requireVision?: boolean;
+  }): ProviderProfile | null {
+    const allowCloud = opts?.allowCloudVision ?? false;
+    const requireVision = opts?.requireVision ?? false;
+    const ranked = this.rankProviders('general');
+
+    const hasVision = (p: ProviderProfile) =>
+      p.supportsVision ?? p.provider.getCapabilities?.().supportsVision ?? false;
+
+    const visionCandidates = ranked.filter((p) => {
+      if (!hasVision(p)) return false;
+      if (p.tier !== 'local' && !allowCloud) return false;
+      return true;
+    });
+
+    if (visionCandidates.length > 0) return visionCandidates[0];
+    if (requireVision) return null;
+
+    // Fallback to text/AX-only provider (preferring local if cloud vision is disallowed)
+    return ranked.find((p) => p.tier === 'local') ?? ranked[0] ?? null;
   }
 
   /**

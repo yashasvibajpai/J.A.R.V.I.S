@@ -99,6 +99,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
         providerId: 'google',
         contextWindow: 1_000_000,
         supportsTools: true,
+        supportsVision: true,
       }),
       providerId: 'google',
       modelId: geminiModel,
@@ -108,6 +109,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       tier: 'free',
       contextWindow: 1_000_000,
       preferredInputTokens: 20_000,
+      supportsVision: true,
     });
     console.log(`[registry] ✓ Google AI Studio (${geminiModel}) registered — free tier`);
   }
@@ -250,6 +252,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       tier: 'local',
       contextWindow: 8192,
       preferredInputTokens: 3_200,
+      supportsVision: /\b(llava|vision|vl|gemma3|gemma4|minicpm-v|moondream|pixtral)\b/i.test(process.env.OLLAMA_MODEL || 'gemma4:e2B'),
     });
     console.log('[registry] ✓ Ollama Local registered — unlimited (768-dim embeddings)');
   }
