@@ -24,7 +24,7 @@
     "express": "^5.1.0",
     "googleapis": "^144.0.0",
     "gray-matter": "^4.0.3",
-    "js-yaml": "^4.1.0",
+    "js-yaml": "^4.3.2",
     "multer": "^2.1.1",
     "ollama": "^0.5.16",
     "openai": "^5.1.0",
