@@ -57,6 +57,15 @@ import { SQLiteResearchStore } from '../stores/SQLiteResearchStore.js';
 import { SQLiteProviderQuota } from '../stores/SQLiteProviderQuota.js';
 import { SQLiteJobQueue } from '../stores/SQLiteJobQueue.js';
 import { TelegramService } from '../services/TelegramService.js';
+import {
+  FridayMailboxService,
+  createDefaultFridayHandler,
+  type MailboxMessageType,
+} from '../services/FridayMailboxService.js';
+import {
+  fridayMailboxMiddleware,
+  fridayActionMiddleware,
+} from '../engine/friday-middleware.js';
 import { ResearchEngine } from '../engine/ResearchEngine.js';
 import { JobRunner, reminderHandler } from '../engine/JobRunner.js';
 import { RoamController, parseRoamInput } from '../engine/RoamEngine.js';
@@ -150,8 +159,15 @@ export async function initJarvisSystem() {
   const captureStore = new SQLiteCaptureStore(resolve(dataDir, 'captures.db'));
   const sessionStore = new SQLiteSessionStore(resolve(dataDir, 'sessions.db'));
 
-  // ── Job Queue & Runner ──────────────────────────────────────────────────────
+  // ── Job Queue & Runner + FRIDAY Mailbox ───────────────────────────────────
   const telegram = new TelegramService();
+  const fridayMailbox = new FridayMailboxService({
+    // Keep the [friday-link] prefix at column 0 so CliLogManager routes background notices to /logs bg
+    // without corrupting the raw-mode terminal prompt while the user is typing.
+    onNotice: (text) => console.log(text),
+  });
+  const handleFridayMessage = createDefaultFridayHandler(router);
+
   const jobQueue = new SQLiteJobQueue(resolve(dataDir, 'jobs.db'));
   const jobRunner = new JobRunner(
     jobQueue,
@@ -159,6 +175,7 @@ export async function initJarvisSystem() {
     { pollIntervalMs: 60_000 }
   );
   jobRunner.start();
+  fridayMailbox.startAutoSweep(handleFridayMessage);
 
   const lancedbDir = resolve(dataDir, 'lancedb');
   const vectorStore = new LanceVectorStore(lancedbDir);
@@ -193,10 +210,12 @@ export async function initJarvisSystem() {
     .use(gbrainMiddleware(router, 2200, gbrainService))
     .use(webSearchMiddleware(webSearch, router))
     .use(taskRecallMiddleware(taskStore, reminderStore))
+    .use(fridayMailboxMiddleware(fridayMailbox))
     .use(contextCompactionMiddleware({ router, llm: router, sessionStore }))
     .markLlmBoundary()
     .use(llmCallMiddleware(router))
     // Post-LLM:
+    .use(fridayActionMiddleware(fridayMailbox))
     .use(fileActionMiddleware(fileService))
     .use(memoryExtractionMiddleware(memoryStore, router, gbrainService))
     .use(taskExtractionMiddleware(taskStore, reminderStore, captureStore, router, jobQueue))
@@ -219,6 +238,8 @@ export async function initJarvisSystem() {
     jobQueue,
     jobRunner,
     telegram,
+    fridayMailbox,
+    handleFridayMessage,
   };
 }
 
@@ -1123,6 +1144,7 @@ ${c.bold}Signature Agent Capabilities:${c.reset}
   ${c.yellow}/logs [bg|live]${c.reset}           Inspect compressed turn trace, background logs, or toggle live mode
   ${c.yellow}/jobs${c.reset}                     Inspect background job queue & pending tasks
   ${c.yellow}/tg <msg>|status${c.reset}            Send a message or check Telegram bot status
+  ${c.yellow}/friday [panel|status|sweep|end|pause|resume|send]${c.reset}  FRIDAY <-> JARVIS mailbox & controls
   ${c.yellow}/clear${c.reset}                    Clear terminal screen and conversation history
   ${c.yellow}/read <path>${c.reset}              Inspect local files in the workspace
   ${c.yellow}/write <path> <text>${c.reset}      Create or overwrite local files
@@ -1195,6 +1217,170 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
         }
       }
       console.log();
+      break;
+    }
+
+    case '/friday': {
+      const sub = rest.trim();
+      const parts = sub.split(/\s+/);
+      const action = (parts[0] || 'status').toLowerCase();
+
+      if (action === 'panel') {
+        const st = await sys.fridayMailbox.getStatus();
+        const paused = sys.fridayMailbox.isPaused();
+        const recent = await sys.fridayMailbox.getRecentArchivedOutbox(2);
+        console.log(`\n${c.cyan}${c.bold}FRIDAY ↔ JARVIS Control Panel${c.reset}`);
+        console.log(`  • Auto-Reply: ${paused ? `${c.yellow}PAUSED${c.reset}` : `${c.green}ACTIVE${c.reset}`}  ${c.dim}(turns: ${sys.fridayMailbox.getAutoReplyCount()}/${sys.fridayMailbox.getMaxAutoReplies()} · sweep: every ${sys.fridayMailbox.getSweepIntervalMinutes()}m)${c.reset}`);
+        console.log(`  • Pending: outbox=${c.yellow}${st.outboxPending.length}${c.reset} · inbox=${c.cyan}${st.inboxPending.length}${c.reset}`);
+        if (recent.length > 0) {
+          const last = recent[recent.length - 1];
+          console.log(`  • Latest from Friday: ${c.dim}${last.frontmatter.id} (${last.frontmatter.type})${c.reset}`);
+        }
+        console.log();
+
+        const answers = await askUserQuestion([
+          {
+            id: 'action',
+            title: 'FRIDAY Mailbox',
+            question: 'FRIDAY ↔ JARVIS Mailbox — choose an action:',
+            options: [
+              'Force end conversation (send closing reply & pause)',
+              paused ? 'Resume auto-replies' : 'Pause auto-replies',
+              'Sweep outbox now',
+              'View latest archived messages',
+              'Close panel',
+            ],
+          },
+        ]);
+        const choice = String(answers.action ?? '');
+
+        if (choice.startsWith('Force end')) {
+          const closed = await sys.fridayMailbox.forceEndConversation();
+          console.log(`\n${c.green}✓ Conversation ended:${c.reset} sent ${closed.fileName} and paused auto-replies.\n`);
+        } else if (choice === 'Pause auto-replies') {
+          sys.fridayMailbox.setPaused(true);
+          console.log(`\n${c.yellow}⏸ FRIDAY auto-replies paused.${c.reset} Use ${c.cyan}/friday resume${c.reset} to re-enable.\n`);
+        } else if (choice === 'Resume auto-replies') {
+          sys.fridayMailbox.setPaused(false);
+          console.log(`\n${c.green}▶ FRIDAY auto-replies resumed.${c.reset}\n`);
+        } else if (choice === 'Sweep outbox now') {
+          const spinner = new JarvisSpinner('Sweeping jarvis-friday-link outbox...');
+          spinner.start();
+          const res = await sys.fridayMailbox.sweepOutbox(sys.handleFridayMessage);
+          spinner.stop(true);
+          console.log(`\n${c.green}✓ Sweep complete:${c.reset} ${res.processed.length} message(s) processed.\n`);
+        } else if (choice === 'View latest archived messages') {
+          const latest = await sys.fridayMailbox.getRecentArchivedOutbox(3);
+          console.log(`\n${c.cyan}${c.bold}Latest from FRIDAY${c.reset}`);
+          if (latest.length === 0) {
+            console.log(`  ${c.dim}No archived messages yet.${c.reset}\n`);
+          } else {
+            for (const m of latest) {
+              console.log(`  ${c.yellow}${m.fileName}${c.reset} (${m.frontmatter.type}): ${m.body.slice(0, 180).replace(/\s+/g, ' ')}`);
+            }
+            console.log();
+          }
+        }
+        break;
+      }
+
+      if (action === 'pause') {
+        sys.fridayMailbox.setPaused(true);
+        console.log(`\n${c.yellow}⏸ FRIDAY auto-replies paused.${c.reset} Incoming messages will still be archived.\n`);
+        break;
+      }
+
+      if (action === 'resume') {
+        sys.fridayMailbox.setPaused(false);
+        console.log(`\n${c.green}▶ FRIDAY auto-replies resumed.${c.reset}\n`);
+        break;
+      }
+
+      if (action === 'end' || action === 'close') {
+        const closingMsg = parts.slice(1).join(' ').trim() || undefined;
+        const closed = await sys.fridayMailbox.forceEndConversation(closingMsg);
+        console.log(`\n${c.green}✓ Sent closing reply (${closed.fileName}) and paused auto-replies.${c.reset}\n`);
+        break;
+      }
+
+      if (action === 'status' || !sub) {
+        const st = await sys.fridayMailbox.getStatus();
+        const paused = sys.fridayMailbox.isPaused();
+        console.log(`\n${c.cyan}${c.bold}FRIDAY ↔ JARVIS Mailbox (Spec v1)${c.reset}`);
+        console.log(`  • Repo: ${c.dim}${st.rootDir}${c.reset} ${st.isGitRepo ? `${c.green}(git)${c.reset}` : `${c.yellow}(local only)${c.reset}`}`);
+        console.log(`  • Auto-Reply: ${paused ? `${c.yellow}PAUSED${c.reset}` : `${c.green}ACTIVE${c.reset}`}  ${c.dim}(turns: ${sys.fridayMailbox.getAutoReplyCount()}/${sys.fridayMailbox.getMaxAutoReplies()} · sweep: every ${sys.fridayMailbox.getSweepIntervalMinutes()}m)${c.reset}`);
+        console.log(`  • Outbox (Friday → JARVIS, pending): ${c.yellow}${st.outboxPending.length}${c.reset}  ${c.dim}(archived: ${st.archivedOutboxCount})${c.reset}`);
+        console.log(`  • Inbox  (JARVIS → Friday, pending): ${c.cyan}${st.inboxPending.length}${c.reset}  ${c.dim}(archived: ${st.archivedInboxCount})${c.reset}`);
+        console.log(`  • Controls: ${c.dim}/friday panel · /friday end · /friday pause · /friday sweep${c.reset}\n`);
+        break;
+      }
+
+      if (action === 'list') {
+        const st = await sys.fridayMailbox.getStatus();
+        console.log(`\n${c.cyan}${c.bold}Pending Mailbox Messages${c.reset}`);
+        if (st.outboxPending.length === 0 && st.inboxPending.length === 0) {
+          console.log(`  ${c.dim}No pending messages.${c.reset}\n`);
+          break;
+        }
+        for (const m of st.outboxPending) {
+          console.log(`  ${c.yellow}[outbox]${c.reset} ${m.fileName} (${m.frontmatter.type}, ${m.frontmatter.priority})`);
+        }
+        for (const m of st.inboxPending) {
+          console.log(`  ${c.cyan}[inbox]${c.reset}  ${m.fileName} (${m.frontmatter.type}, ${m.frontmatter.priority})`);
+        }
+        console.log();
+        break;
+      }
+
+      if (action === 'sweep') {
+        const minArg = parts[1];
+        if (minArg !== undefined) {
+          const mins = Number(minArg);
+          if (!Number.isFinite(mins) || mins < 1) {
+            console.log(`${c.yellow}Usage:${c.reset} /friday sweep [minutes >= 1]\n`);
+            break;
+          }
+          const updated = sys.fridayMailbox.setSweepIntervalMinutes(mins);
+          console.log(`\n${c.green}✓ FRIDAY mailbox auto-sweep set to every ${updated} minute(s).${c.reset}\n`);
+          break;
+        }
+        const spinner = new JarvisSpinner('Sweeping jarvis-friday-link outbox...');
+        spinner.start();
+        const res = await sys.fridayMailbox.sweepOutbox(sys.handleFridayMessage);
+        spinner.stop(true);
+        console.log(`\n${c.green}✓ Sweep complete:${c.reset} ${res.processed.length} message(s) processed.`);
+        for (const p of res.processed) {
+          console.log(`  • ${p.id} (${p.type}) → ${p.status}${p.replyId ? ` [reply: ${p.replyId}]` : ''}`);
+        }
+        if (res.errors.length > 0) {
+          console.log(`${c.red}Errors:${c.reset} ${res.errors.join('; ')}`);
+        }
+        console.log();
+        break;
+      }
+
+      // /friday send [note|task|question] <text>  OR  /friday <text>
+      let msgType: MailboxMessageType = 'note';
+      let msgBody = sub;
+      if (action === 'send') {
+        const maybeType = (parts[1] || '').toLowerCase();
+        if (maybeType === 'note' || maybeType === 'task' || maybeType === 'question') {
+          msgType = maybeType;
+          msgBody = parts.slice(2).join(' ').trim();
+        } else {
+          msgBody = parts.slice(1).join(' ').trim();
+        }
+      }
+      if (!msgBody) {
+        console.log(`${c.yellow}Usage:${c.reset} /friday [status|sweep|list|send <note|task|question> <text>]\n`);
+        break;
+      }
+      const sent = await sys.fridayMailbox.sendToFriday({
+        type: msgType,
+        slug: msgBody.slice(0, 40),
+        body: msgBody,
+      });
+      console.log(`\n${c.green}✓ Sent to Friday (${sent.frontmatter.type}):${c.reset} ${sent.fileName}\n`);
       break;
     }
 

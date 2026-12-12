@@ -68,6 +68,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: '/write', args: '<path> <text>', insertText: '/write ', description: 'Create or overwrite a local file', hasArgs: true },
   { cmd: '/pdf', args: '<file> <text>', insertText: '/pdf ', description: 'Compile Markdown into a PDF document', hasArgs: true },
   { cmd: '/tg', args: '<msg>|status', insertText: '/tg ', description: 'Send Telegram message or check status', hasArgs: true },
+  { cmd: '/friday', args: '[panel|status|sweep [min]|end|pause|resume]', insertText: '/friday ', description: 'FRIDAY <-> JARVIS mailbox & control panel', hasArgs: true },
   { cmd: '/exec', args: '<command>', insertText: '/exec ', description: 'Execute shell command with confirmation', hasArgs: true },
   { cmd: '/clear', insertText: '/clear', description: 'Clear screen and conversation history' },
   { cmd: '/help', insertText: '/help', description: 'Show full command guide' },
