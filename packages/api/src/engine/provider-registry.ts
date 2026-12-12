@@ -87,29 +87,135 @@ export function buildProviderRegistry(): ProviderProfile[] {
 
   // ─── Free-Tier Cloud Providers ──────────────────────────────────────────
 
-  // Google AI Studio — Gemini 2.5 Flash
+  // Google AI Studio — Tiered Multi-Model Pool (independent per-model quotaKeys)
   const googleApiKey = process.env.GOOGLE_AI_API_KEY || process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_KEY;
   if (googleApiKey) {
-    const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-    profiles.push({
-      provider: new OpenAICompatibleAdapter({
-        apiKey: googleApiKey,
-        baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai',
-        model: geminiModel,
-        providerId: 'google',
+    type GoogleModelSpec = {
+      id: string;
+      scores: ProviderProfile['scores'];
+      limits: RateLimits;
+      contextWindow: number;
+      preferredInputTokens: number;
+      supportsTools: boolean;
+      supportsVision: boolean;
+    };
+
+    const googleModels: GoogleModelSpec[] = [
+      // Flagship Flash / Hydrogen (5 RPM · 250K TPM · 20 RPD each) — reserved for genuine reasoning, complex coding & vision
+      {
+        id: 'gemini-3.8-flash',
+        scores: { general: 7, coding: 9, reasoning: 10, creative: 7, quick: 5, tool_use: 7, embedding: 0 },
+        limits: { rpm: 5, rpd: 20, tokensPerMinute: 250_000, tokensPerDay: 1_000_000 },
         contextWindow: 1_000_000,
+        preferredInputTokens: 20_000,
         supportsTools: true,
-      }),
-      providerId: 'google',
-      modelId: geminiModel,
-      scores: { general: 9, coding: 8, reasoning: 9, creative: 8, quick: 8, tool_use: 9, embedding: 0 },
-      limits: { rpm: 10, rpd: 1500, tokensPerDay: 1_000_000 },
-      state: freshState(),
-      tier: 'free',
-      contextWindow: 1_000_000,
-      preferredInputTokens: 20_000,
-    });
-    console.log(`[registry] ✓ Google AI Studio (${geminiModel}) registered — free tier`);
+        supportsVision: true,
+      },
+      {
+        id: 'gemini-4-hydrogen',
+        scores: { general: 7, coding: 9, reasoning: 10, creative: 7, quick: 5, tool_use: 7, embedding: 0 },
+        limits: { rpm: 5, rpd: 20, tokensPerMinute: 250_000, tokensPerDay: 1_000_000 },
+        contextWindow: 1_000_000,
+        preferredInputTokens: 20_000,
+        supportsTools: true,
+        supportsVision: true,
+      },
+      {
+        id: 'gemini-3.5-flash',
+        scores: { general: 8, coding: 8, reasoning: 8, creative: 8, quick: 6, tool_use: 8, embedding: 0 },
+        limits: { rpm: 5, rpd: 20, tokensPerMinute: 250_000, tokensPerDay: 1_000_000 },
+        contextWindow: 1_000_000,
+        preferredInputTokens: 20_000,
+        supportsTools: true,
+        supportsVision: true,
+      },
+      {
+        id: 'gemini-3-flash-preview',
+        scores: { general: 8, coding: 8, reasoning: 8, creative: 8, quick: 6, tool_use: 8, embedding: 0 },
+        limits: { rpm: 5, rpd: 20, tokensPerMinute: 250_000, tokensPerDay: 1_000_000 },
+        contextWindow: 1_000_000,
+        preferredInputTokens: 20_000,
+        supportsTools: true,
+        supportsVision: true,
+      },
+      // Flash Lite workhorses (15 RPM · 250K TPM · 500 RPD each) — default for general chat, tools, quick replies & background tasks
+      {
+        id: 'gemini-3.5-flash-lite',
+        scores: { general: 9, coding: 8, reasoning: 7, creative: 9, quick: 9, tool_use: 9, embedding: 0 },
+        limits: { rpm: 15, rpd: 500, tokensPerMinute: 250_000, tokensPerDay: 3_000_000 },
+        contextWindow: 1_000_000,
+        preferredInputTokens: 16_000,
+        supportsTools: true,
+        supportsVision: true,
+      },
+      {
+        id: 'gemini-3.1-flash-lite',
+        scores: { general: 9, coding: 8, reasoning: 7, creative: 9, quick: 9, tool_use: 9, embedding: 0 },
+        limits: { rpm: 15, rpd: 500, tokensPerMinute: 250_000, tokensPerDay: 3_000_000 },
+        contextWindow: 1_000_000,
+        preferredInputTokens: 16_000,
+        supportsTools: true,
+        supportsVision: true,
+      },
+      // Gemma 4 high-RPD text pool (30 RPM · 15K TPM · 14.4K RPD each) — high-volume lightweight text fallback
+      {
+        id: 'gemma-4-31b-it',
+        scores: { general: 7, coding: 7, reasoning: 7, creative: 7, quick: 8, tool_use: 5, embedding: 0 },
+        limits: { rpm: 30, rpd: 14_400, tokensPerMinute: 15_000, tokensPerDay: 5_000_000 },
+        contextWindow: 128_000,
+        preferredInputTokens: 8_000,
+        supportsTools: false,
+        supportsVision: false,
+      },
+      {
+        id: 'gemma-4-26b-a4b-it',
+        scores: { general: 7, coding: 7, reasoning: 6, creative: 7, quick: 8, tool_use: 5, embedding: 0 },
+        limits: { rpm: 30, rpd: 14_400, tokensPerMinute: 15_000, tokensPerDay: 5_000_000 },
+        contextWindow: 128_000,
+        preferredInputTokens: 8_000,
+        supportsTools: false,
+        supportsVision: false,
+      },
+    ];
+
+    const customGemini = process.env.GEMINI_MODEL?.trim();
+    if (customGemini && !googleModels.some((m) => m.id === customGemini)) {
+      googleModels.unshift({
+        id: customGemini,
+        scores: { general: 9, coding: 8, reasoning: 9, creative: 8, quick: 7, tool_use: 9, embedding: 0 },
+        limits: configuredLimits('JARVIS_GOOGLE_', { rpm: 5, rpd: 20, tokensPerMinute: 250_000, tokensPerDay: 1_000_000 }),
+        contextWindow: 1_000_000,
+        preferredInputTokens: 20_000,
+        supportsTools: true,
+        supportsVision: true,
+      });
+    }
+
+    for (const spec of googleModels) {
+      const envPrefix = `JARVIS_GOOGLE_${spec.id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_`;
+      profiles.push({
+        provider: new OpenAICompatibleAdapter({
+          apiKey: googleApiKey,
+          baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai',
+          model: spec.id,
+          providerId: 'google',
+          contextWindow: spec.contextWindow,
+          supportsTools: spec.supportsTools,
+          supportsVision: spec.supportsVision,
+        }),
+        providerId: 'google',
+        modelId: spec.id,
+        quotaKey: `google/${spec.id}`,
+        scores: spec.scores,
+        limits: configuredLimits(envPrefix, spec.limits),
+        state: freshState(),
+        tier: 'free',
+        contextWindow: spec.contextWindow,
+        preferredInputTokens: spec.preferredInputTokens,
+        supportsVision: spec.supportsVision,
+      });
+    }
+    console.log(`[registry] ✓ Google AI Studio (${googleModels.length} tiered models: 3.8-flash, 4-hydrogen, flash-lite, gemma-4) registered — free tier`);
   }
 
   // Groq — Qwen 3.8 27B / GPT-OSS 120B (ultra-low latency)
@@ -250,6 +356,7 @@ export function buildProviderRegistry(): ProviderProfile[] {
       tier: 'local',
       contextWindow: 8192,
       preferredInputTokens: 3_200,
+      supportsVision: /\b(llava|vision|vl|gemma3|gemma4|minicpm-v|moondream|pixtral)\b/i.test(process.env.OLLAMA_MODEL || 'gemma4:e2B'),
     });
     console.log('[registry] ✓ Ollama Local registered — unlimited (768-dim embeddings)');
   }

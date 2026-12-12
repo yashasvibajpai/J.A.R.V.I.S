@@ -49,8 +49,9 @@ Open `packages/api/.env` and add **at least one** LLM provider key (or run Ollam
 # Option A: Start the API server + Next.js Web UI
 pnpm dev
 
-# Option B: Launch the interactive Terminal Agent
+# Option B: Launch the interactive Terminal Agent (add --voice for streaming LuxTTS replies)
 pnpm jarvis
+pnpm jarvis --voice
 
 # Option C: Ask a single question from your terminal
 pnpm jarvis "Summarize the latest news on solid-state batteries"
@@ -72,7 +73,7 @@ Start `pnpm dev` and open `http://localhost:3000`.
 - **Voice:** If Voicebox is configured, click the mic to speak and listen to replies.
 
 ### B. Terminal Agent (`pnpm jarvis`)
-`pnpm jarvis` launches an interactive terminal REPL with streaming output, file tools, live web search, and background research.
+`pnpm jarvis` launches an interactive terminal REPL with ANSI-rendered streaming Markdown, slash-command autocomplete with descriptions, compressed per-turn logs (with red fault alerts), file tools, live web search, and background research.
 
 | Category | Command | What It Does |
 |---|---|---|
@@ -82,13 +83,16 @@ Start `pnpm dev` and open `http://localhost:3000`.
 | | `/reason [low\|med\|high\|auto]` | Adjust reasoning effort |
 | | `/deep <query>` | Run a query with deep analytical reasoning |
 | | `/ask` | Open a tabbed wizard for multi-choice design questions |
+| **Voice & Screen Roam** | `/voice [on\|off\|status]` | Toggle streaming Voicebox LuxTTS audio replies (or launch with `--voice`) |
+| | `/mic` | Record voice input from your microphone and transcribe via Voicebox |
+| | `/roam [question\|next\|stop\|off]` | Enter macOS Roam Mode (`"JARVIS, let's roam"` alias also works) |
 | **Files, Search & RAG** | `/read <path>` / `/write <path> <text>` | Inspect or write files in your workspace |
 | | `/pdf <file.pdf> <markdown>` | Compile a styled multi-page PDF directly from Markdown |
 | | `/search <query>` | Run a live web search (Google News RSS & DuckDuckGo) |
 | | `/rag <query>` | Search your Obsidian vault via LanceDB |
 | | `/brain <query>` | Query GBrain knowledge graph (`/brain recall`, `/brain remember`) |
 | | `/exec <command>` | Run a shell command (asks for confirmation first) |
-| **System & Messaging** | `/status` / `/jobs` | Inspect memory counts, routing, and background job queue |
+| **System & Messaging** | `/status` / `/jobs` / `/logs` | Inspect memory/routing, background jobs, or toggle verbose turn logs |
 | | `/tg <msg>\|status` | Send a Telegram message or check bot status |
 | | `/clear` / `/exit` | Reset terminal history or quit |
 
@@ -135,6 +139,25 @@ flowchart LR
 
 </details>
 
+### E. Screen-Aware Roam Mode (`/roam`, macOS)
+Roam Mode pairs `pnpm jarvis` with a native macOS companion app (`packages/desktop-macos`, built as `JarvisRoam.app`) that floats a quantized LED-matrix orb on your screen, captures displays via ScreenCaptureKit + Accessibility bounds, and draws click-through visual guidance directly over your apps.
+
+**Build the macOS helper once:**
+```bash
+pnpm --filter @jarvis/desktop-macos build
+```
+*(Requires macOS Screen Recording permission in **System Settings → Privacy & Security → Screen Recording** for the terminal / `JarvisRoam`.)*
+
+- **Start / Stop:** Type `/roam` (or `JARVIS, let's roam`) in `pnpm jarvis` to launch the floating orb; `/roam off` exits.
+- **Floating LED-Matrix Orb:**
+  - **Left-click the orb** to open the inline `Ask JARVIS...` pill (`Enter` to ask, `Esc` to close); **drag** to move it anywhere.
+  - **Right-click the orb** for `Ask JARVIS…`, `Select Region…` (drag-to-crop a specific area), `Stop Current Step`, or `Exit Roam`.
+- **Two Visual Modes:**
+  - **Walkthroughs ("Shows You How"):** Highlights the next UI control with corner brackets and a rotating cursor reticle; clicking inside the highlighted target auto-advances to the next step (`/roam next` also advances manually).
+  - **Explanations ("Explains Anything"):** Draws pixel-aligned glowing ink annotations (`card`, `arrow`, `ring`, `box`, `badge`) beside what you're reading.
+- **Dismiss Anytime:** Press `Esc` anywhere on your system (or click `Esc ×` on the caption bubble) to immediately clear all on-screen annotations and highlights.
+- **Cloud-First Vision & Voice:** Uses vision-capable models via `SmartRouter` (e.g. `google/gemini-2.5-flash`; toggle with `/roam cloud on|off` or `ROAM_CLOUD_VISION`), and speaks captions automatically when `--voice` is active.
+
 ---
 
 ## 3. Optional Integrations
@@ -146,7 +169,7 @@ Enable only what you need in `packages/api/.env`:
 | **Obsidian Vault RAG** | Semantic search over your personal Markdown notes | `OBSIDIAN_VAULT_PATH` |
 | **Google Calendar** | Injects today's upcoming events when relevant | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` |
 | **Telegram** | Bot notifications & `/tg` CLI messaging | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_DEFAULT_CHAT_ID` |
-| **Voicebox** | Browser mic speech-to-text & LuxTTS audio replies | `VOICEBOX_URL`, `VOICEBOX_PROFILE_ID` |
+| **Voicebox** | Browser mic + CLI `--voice` LuxTTS speech & `/mic` STT | `VOICEBOX_URL` (or `VOICEBOX_USE_LOCAL=true`), `VOICEBOX_PROFILE_ID` |
 | **GBrain** | Persistent MCP knowledge graph (`query`, `remember`, `recall`), research capture | `GBRAIN_ENABLED=true` |
 | **Personality** | Customize JARVIS's tone & rules via YAML | `CARTRIDGE_PATH` (default: `packages/config/jarvis-personality.yaml`) |
 
@@ -161,6 +184,25 @@ Enable only what you need in `packages/api/.env`:
 
 </details>
 
+### E. Screen-Aware Roam Mode (`/roam`, macOS)
+Roam Mode pairs `pnpm jarvis` with a native macOS companion app (`packages/desktop-macos`, built as `JarvisRoam.app`) that floats a quantized LED-matrix orb on your screen, captures displays via ScreenCaptureKit + Accessibility bounds, and draws click-through visual guidance directly over your apps.
+
+**Build the macOS helper once:**
+```bash
+pnpm --filter @jarvis/desktop-macos build
+```
+*(Requires macOS Screen Recording permission in **System Settings → Privacy & Security → Screen Recording** for the terminal / `JarvisRoam`.)*
+
+- **Start / Stop:** Type `/roam` (or `JARVIS, let's roam`) in `pnpm jarvis` to launch the floating orb; `/roam off` exits.
+- **Floating LED-Matrix Orb:**
+  - **Left-click the orb** to open the inline `Ask JARVIS...` pill (`Enter` to ask, `Esc` to close); **drag** to move it anywhere.
+  - **Right-click the orb** for `Ask JARVIS…`, `Select Region…` (drag-to-crop a specific area), `Stop Current Step`, or `Exit Roam`.
+- **Two Visual Modes:**
+  - **Walkthroughs ("Shows You How"):** Highlights the next UI control with corner brackets and a rotating cursor reticle; clicking inside the highlighted target auto-advances to the next step (`/roam next` also advances manually).
+  - **Explanations ("Explains Anything"):** Draws pixel-aligned glowing ink annotations (`card`, `arrow`, `ring`, `box`, `badge`) beside what you're reading.
+- **Dismiss Anytime:** Press `Esc` anywhere on your system (or click `Esc ×` on the caption bubble) to immediately clear all on-screen annotations and highlights.
+- **Cloud-First Vision & Voice:** Uses vision-capable models via `SmartRouter` (e.g. `google/gemini-2.5-flash`; toggle with `/roam cloud on|off` or `ROAM_CLOUD_VISION`), and speaks captions automatically when `--voice` is active.
+
 ---
 
 ## 4. How It Works (Architecture & Pipeline)
@@ -168,11 +210,12 @@ Enable only what you need in `packages/api/.env`:
 ```
 J.A.R.V.I.S/
 ├── packages/
-│   ├── api/          # Express 5 server, CLI, SmartRouter, middleware, SQLite/LanceDB stores
-│   ├── web/          # Next.js 16 PWA (chat UI, sessions, voice, smart-zone badge)
-│   ├── shared/       # Shared TypeScript interfaces (LLMProvider, MemoryStore, VectorStore, etc.)
-│   ├── config/       # Personality cartridge (jarvis-personality.yaml)
-│   └── data/         # Local SQLite databases & LanceDB vectors (created at runtime)
+│   ├── api/           # Express 5 server, CLI, SmartRouter, RoamEngine, middleware, SQLite/LanceDB
+│   ├── web/           # Next.js 16 PWA (chat UI, sessions, voice, smart-zone badge)
+│   ├── desktop-macos/ # Native Swift ScreenCaptureKit + Accessibility companion (JarvisRoam.app)
+│   ├── shared/        # Shared TypeScript interfaces (LLMProvider, MemoryStore, VectorStore, etc.)
+│   ├── config/        # Personality cartridge (jarvis-personality.yaml)
+│   └── data/          # Local SQLite databases & LanceDB vectors (created at runtime)
 ├── docs/             # ADRs, memory explainer, research & context-engineering plans
 ├── flow.md           # Detailed sequence diagrams & execution guarantees
 └── decisions.md      # Architectural decision log

@@ -77,6 +77,8 @@ export interface JobRunnerOptions {
   pruneEveryN?: number;
   /** Emit console.log diagnostics */
   verbose?: boolean;
+  /** Optional async hook run at the end of each tick (and on startup) */
+  onTick?: () => Promise<void> | void;
 }
 
 /**
@@ -101,6 +103,7 @@ export class JobRunner {
   private readonly pollIntervalMs: number;
   private readonly pruneEveryN: number;
   private readonly verbose: boolean;
+  private readonly onTick?: () => Promise<void> | void;
 
   constructor(
     private readonly queue: SQLiteJobQueue,
@@ -110,6 +113,7 @@ export class JobRunner {
     this.pollIntervalMs = options.pollIntervalMs ?? 60_000;
     this.pruneEveryN = options.pruneEveryN ?? 100;
     this.verbose = options.verbose ?? false;
+    this.onTick = options.onTick;
 
     for (const h of handlers) {
       this.handlers.set(h.type, h);
@@ -171,6 +175,14 @@ export class JobRunner {
     let job: Job | null;
     while ((job = this.queue.claimNext()) !== null) {
       await this.dispatch(job);
+    }
+
+    if (this.onTick) {
+      try {
+        await this.onTick();
+      } catch (err: any) {
+        this.log(`[jobs] ⚠️  onTick hook error: ${err?.message ?? String(err)}`);
+      }
     }
   }
 

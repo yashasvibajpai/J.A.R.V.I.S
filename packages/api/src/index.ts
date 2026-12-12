@@ -10,6 +10,14 @@ import type { Message } from '@jarvis/shared';
 import { SmartRouter } from './engine/SmartRouter.js';
 import { buildProviderRegistry } from './engine/provider-registry.js';
 import { TelegramService } from './services/TelegramService.js';
+import {
+  FridayMailboxService,
+  createDefaultFridayHandler,
+} from './services/FridayMailboxService.js';
+import {
+  fridayMailboxMiddleware,
+  fridayActionMiddleware,
+} from './engine/friday-middleware.js';
 import { loadCartridge, buildSystemPrompt } from './engine/personality.js';
 import {
   Pipeline,
@@ -102,6 +110,10 @@ if (telegram.isConfigured()) {
   console.log('[init] ✓ Telegram Bot Service active');
 }
 
+const fridayMailbox = new FridayMailboxService({
+  onNotice: (text) => console.log(text),
+});
+
 const webSearch = new WebSearchService();
 console.log('[init] ✓ WebSearchService active (Google News RSS + DDG)');
 
@@ -132,10 +144,12 @@ const pipeline = new Pipeline()
   .use(gbrainMiddleware(chain, 2200, gbrainService))
   .use(webSearchMiddleware(webSearch, chain))
   .use(taskRecallMiddleware(taskStore, reminderStore))
+  .use(fridayMailboxMiddleware(fridayMailbox))
   .use(contextCompactionMiddleware({ router: chain, llm: chain, sessionStore }))
   .markLlmBoundary()  // ← buildContext() stops here; streaming handles LLM itself
   .use(llmCallMiddleware(chain))
   // Post-LLM steps:
+  .use(fridayActionMiddleware(fridayMailbox))
   .use(fileActionMiddleware(fileService))
   // Fire-and-forget steps:
   .use(memoryExtractionMiddleware(memoryStore, chain, gbrainService))
@@ -770,6 +784,9 @@ app.listen(PORT, '0.0.0.0', () => {
     });
     console.log(`[init] ✓ Telegram two-way polling active (chatId: ${telegram.getDefaultChatId()})`);
   }
+
+  fridayMailbox.startAutoSweep(createDefaultFridayHandler(chain));
+  console.log(`[init] ✓ FRIDAY Mailbox auto-sweep active every ${fridayMailbox.getSweepIntervalMinutes()}m (${fridayMailbox.rootDir})`);
 });
 
 export default app;
