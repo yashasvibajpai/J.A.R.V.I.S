@@ -13,6 +13,7 @@ import { TelegramService } from './services/TelegramService.js';
 import {
   FridayMailboxService,
   createDefaultFridayHandler,
+  relayCrucialMailboxEvent,
 } from './services/FridayMailboxService.js';
 import {
   fridayMailboxMiddleware,
@@ -120,23 +121,7 @@ if (telegram.isConfigured()) {
 const fridayMailbox = new FridayMailboxService({
   onNotice: (text) => console.log(text),
   onCrucialEvent: (ev) => {
-    if (!telegram.isConfigured()) return;
-    const header =
-      ev.kind === 'blocked'
-        ? '⛔ FRIDAY Mailbox — Approval Required'
-        : ev.kind === 'decision_needed'
-          ? '❓ FRIDAY Mailbox — Decision Needed'
-          : ev.kind === 'failed'
-            ? '✖ FRIDAY Mailbox — Sweep Failure'
-            : '✅ FRIDAY Mailbox — Task Completed';
-    const parts = [
-      header,
-      `ID: ${ev.id}`,
-      ev.summary,
-      ...(ev.detail ? [`Context: ${ev.detail}`] : []),
-      'Inspect: /friday digest or /friday panel in CLI.',
-    ];
-    void telegram.sendMessage(parts.join('\n')).catch(() => {});
+    relayCrucialMailboxEvent(telegram, fridayMailbox, ev);
   },
 });
 
@@ -178,7 +163,8 @@ const pipeline = new Pipeline()
   .use(systemPromptMiddleware(systemPrompt))
   .use(
     groundTruthMiddleware({
-      getModelId: getActiveServerModelId,
+      getModelId: () => chain.getPreferredModelId('general') ?? getActiveServerModelId(),
+      surface: 'chat',
       repoRoot: resolveWorkspaceRoot(process.cwd()),
       mailbox: fridayMailbox,
     })
@@ -802,10 +788,10 @@ app.listen(PORT, '0.0.0.0', () => {
       return created.id;
     };
 
-    telegram.startPolling(async ({ chatId, text }) => {
+    telegram.startPolling(async ({ chatId, text, replyToMessageId }) => {
       if (text === '/start' || text === '/help') {
         await telegram.sendMessage(
-          'JARVIS online. Send any message to chat, or /new to start a fresh session.',
+          'JARVIS online. Send any message to chat, reply to a verification prompt, or use /new to start a fresh session.',
           { chatId }
         );
         return;
@@ -814,6 +800,12 @@ app.listen(PORT, '0.0.0.0', () => {
         const created = sessionStore.createSession('Telegram Chat');
         telegramSessionId = created.id;
         await telegram.sendMessage('Fresh Telegram session started.', { chatId });
+        return;
+      }
+
+      const bossAnswer = await fridayMailbox.submitBossAnswer(text, replyToMessageId).catch(() => null);
+      if (bossAnswer) {
+        await telegram.sendMessage('✓ Sent your answer to FRIDAY.', { chatId });
         return;
       }
 
@@ -838,7 +830,7 @@ app.listen(PORT, '0.0.0.0', () => {
   fridayMailbox.startAutoSweep(
     createDefaultFridayHandler(chain, {
       mailbox: fridayMailbox,
-      getModelId: getActiveServerModelId,
+      getModelId: () => chain.getPreferredModelId('quick') ?? getActiveServerModelId(),
       repoRoot: resolveWorkspaceRoot(process.cwd()),
       systemPrompt,
     })

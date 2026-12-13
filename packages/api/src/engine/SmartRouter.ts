@@ -531,6 +531,14 @@ export class SmartRouter implements LLMProvider {
   }
 
   /**
+   * Returns `providerId/modelId` for the top ranked available provider for `taskType`.
+   */
+  getPreferredModelId(taskType: TaskType = 'general'): string | undefined {
+    const top = this.rankProviders(taskType)[0];
+    return top ? `${top.providerId}/${top.modelId}` : undefined;
+  }
+
+  /**
    * Selects an eligible provider for Roam mode, respecting local vs cloud vision
    * approval and `supportsVision` capabilities.
    */

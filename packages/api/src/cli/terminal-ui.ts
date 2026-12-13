@@ -281,14 +281,14 @@ export async function askUserQuestion(questions: QuestionTab[]): Promise<Record<
       }
 
       outputLines.push(tabBar);
-      outputLines.push(`╭─ ${c.bold}${c.cyan}${q.title}${c.reset} ${c.dim}(${currentTab + 1}/${numTabs})${c.reset} ` + '─'.repeat(Math.max(0, width - q.title.length - 18)) + '╮');
+      outputLines.push(`╭─ ${c.bold}${c.cyan}${q.title}${c.reset} ${c.dim}(${currentTab + 1}/${numTabs})${c.reset}`);
       outputLines.push(`│ ${c.bold}${q.question}${c.reset}`);
       if (q.is_multi_select) {
         outputLines.push(`│ ${c.dim}(Multi-select: [Space] to toggle, [Enter] to confirm)${c.reset}`);
       } else {
         outputLines.push(`│ ${c.dim}(Select one: [↑/↓] Navigate, [Enter] Next/Confirm)${c.reset}`);
       }
-      outputLines.push(`│${' '.repeat(width - 2)}│`);
+      outputLines.push('│');
 
       // ── Options List ──
       const allOptions = [...q.options, 'Other (custom input)...'];
@@ -321,8 +321,8 @@ export async function askUserQuestion(questions: QuestionTab[]): Promise<Record<
         outputLines.push(`│  ${pointer} ${indicator} ${styledText}${customVal}`);
       }
 
-      outputLines.push(`│${' '.repeat(width - 2)}│`);
-      outputLines.push(`╰─ ${c.dim}[↑/↓] Options  [←/→ or Tab] Switch Tab  [Enter] Next/Done${c.reset} ` + '─'.repeat(Math.max(0, width - 58)) + '╯');
+      outputLines.push('│');
+      outputLines.push(`╰─ ${c.dim}[↑/↓] Options  [←/→ or Tab] Switch Tab  [Enter] Next/Done  [Esc] Skip${c.reset}`);
 
       for (const line of outputLines) {
         console.log(line);
@@ -379,13 +379,7 @@ export async function askUserQuestion(questions: QuestionTab[]): Promise<Record<
       process.stdout.write(`\x1b[${renderedLineCount}A\x1b[0J`);
       renderedLineCount = 0;
 
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      const customVal = await new Promise<string>((res) => {
-        rl.question(`\n${c.cyan}Enter your custom choice for "${q.title}":${c.reset} `, (ans) => {
-          rl.close();
-          res(ans.trim());
-        });
-      });
+      const customVal = await readRawLine(`\n${c.cyan}Enter your custom choice for "${q.title}":${c.reset} `);
 
       if (customVal) {
         customAnswers[q.id] = customVal;
@@ -409,7 +403,6 @@ export async function askUserQuestion(questions: QuestionTab[]): Promise<Record<
       // Exit on Ctrl+C or Escape
       if ((key.ctrl && key.name === 'c') || key.name === 'escape') {
         cleanup();
-        console.log(`\n${c.yellow}Question form cancelled.${c.reset}\n`);
         resolve({});
         return;
       }
@@ -492,6 +485,136 @@ export async function askUserQuestion(questions: QuestionTab[]): Promise<Record<
     process.stdin.on('keypress', onKeypress);
     render();
   });
+}
+
+/**
+ * Wrap plain text gently to fit within `maxWidth` columns without splitting words mid-token.
+ */
+function wrapTextLines(text: string, maxWidth: number): string[] {
+  const words = text.replace(/\s+/g, ' ').trim().split(' ');
+  const lines: string[] = [];
+  let current = '';
+  for (const word of words) {
+    if (!current) {
+      current = word;
+    } else if (current.length + 1 + word.length <= maxWidth) {
+      current += ` ${word}`;
+    } else {
+      lines.push(current);
+      current = word;
+    }
+  }
+  if (current) lines.push(current);
+  return lines.length > 0 ? lines : [''];
+}
+
+export interface BossQuestionCardInput {
+  id: string;
+  mailboxTaskId: string;
+  questionVerbatim: string;
+  ageLabel: string;
+  pendingCount: number;
+  verbose?: boolean;
+}
+
+/**
+ * Renders the clean Boss-Question card (§4) with the answer input focused immediately:
+ * - Question shown once in FRIDAY's own words
+ * - Relative age + channel only (internal IDs hidden unless `verbose` is true)
+ * - Enter submits the answer verbatim; Esc or empty skips cleanly without "cancelled" noise
+ */
+/**
+ * Single-line raw TTY reader shared by `askUserQuestion` custom input and `promptBossQuestionCard`.
+ * Avoids spawning a nested `readline.createInterface` on top of an already-attached REPL stdin.
+ */
+async function readRawLine(promptLabel: string): Promise<string | null> {
+  if (!process.stdin.isTTY) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    return new Promise((resolve) => {
+      rl.question(promptLabel, (ans) => {
+        rl.close();
+        const trimmed = ans.trim();
+        resolve(trimmed || null);
+      });
+    });
+  }
+
+  return new Promise((resolve) => {
+    let buffer = '';
+    const promptLines = promptLabel.split('\n');
+    const inlinePrompt = promptLines[promptLines.length - 1] ?? '';
+    if (promptLines.length > 1) {
+      process.stdout.write(promptLines.slice(0, -1).join('\n') + '\n');
+    }
+
+    process.stdout.write('\x1b[?25h');
+    readline.emitKeypressEvents(process.stdin);
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+
+    const renderInput = () => {
+      process.stdout.write(`\r\x1b[2K${inlinePrompt}${buffer}`);
+    };
+
+    const finish = (val: string | null) => {
+      process.stdin.removeListener('keypress', onKey);
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+      process.stdout.write('\n');
+      resolve(val);
+    };
+
+    const onKey = (str: string, key: readline.Key) => {
+      if (!key) return;
+      if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
+        finish(null);
+        return;
+      }
+      if (key.name === 'return' || key.name === 'enter') {
+        const trimmed = buffer.trim();
+        finish(trimmed || null);
+        return;
+      }
+      if (key.name === 'backspace') {
+        if (buffer.length > 0) {
+          buffer = buffer.slice(0, -1);
+          renderInput();
+        }
+        return;
+      }
+      if (!key.ctrl && !key.meta && str && str >= ' ') {
+        buffer += str;
+        renderInput();
+      }
+    };
+
+    process.stdin.on('keypress', onKey);
+    renderInput();
+  });
+}
+
+export async function promptBossQuestionCard(
+  item: BossQuestionCardInput
+): Promise<string | null> {
+  const maxWrap = Math.max(40, Math.min((process.stdout.columns || 80) - 8, 70));
+  const wrapped = wrapTextLines(`"${item.questionVerbatim}"`, maxWrap);
+  const qWord = item.pendingCount === 1 ? 'question' : 'questions';
+
+  console.log();
+  console.log(`${c.cyan}${c.bold}FRIDAY${c.reset} ${c.dim}·${c.reset} ${item.pendingCount} ${qWord} waiting on you`);
+  if (item.verbose) {
+    console.log(`  ${c.dim}[${item.id} · ${item.mailboxTaskId}]${c.reset}`);
+  }
+  console.log();
+  for (let i = 0; i < wrapped.length; i++) {
+    const prefix = i === 0 ? '  ' : '   ';
+    console.log(`${prefix}${c.bold}${wrapped[i]}${c.reset}`);
+  }
+  console.log(`   ${c.dim}Asked ${item.ageLabel} · via mailbox${c.reset}`);
+  console.log();
+  console.log(`  ${c.cyan}[ Answer ]${c.reset}  ${c.dim}[ Skip for now ]${c.reset}  ${c.dim}(Enter sends · Esc skips)${c.reset}`);
+
+  return readRawLine(`  ${c.cyan}›${c.reset} `);
 }
 
 /**

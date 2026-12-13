@@ -60,8 +60,10 @@ import { TelegramService } from '../services/TelegramService.js';
 import {
   FridayMailboxService,
   createDefaultFridayHandler,
+  relayCrucialMailboxEvent,
   type MailboxMessageType,
 } from '../services/FridayMailboxService.js';
+import { formatRelativeAge } from '../services/BossQuestionQueue.js';
 import {
   fridayMailboxMiddleware,
   fridayActionMiddleware,
@@ -95,6 +97,7 @@ import {
   JarvisSpinner,
   renderEphemeralAside,
   askUserQuestion,
+  promptBossQuestionCard,
   JARVIS_TIPS,
   MarkdownStreamRenderer,
   renderMarkdownToAnsi,
@@ -175,42 +178,73 @@ export async function initJarvisSystem() {
 
   // ── Job Queue & Runner + FRIDAY Mailbox ───────────────────────────────────
   const telegram = new TelegramService();
-  const pendingApprovals: Array<{ id: string; kind: string; summary: string; detail?: string; createdAt: number }> = [];
+  const pendingApprovals: Array<{
+    id: string;
+    queueId?: string;
+    kind: string;
+    summary: string;
+    detail?: string;
+    askedAt?: string;
+    createdAt: number;
+  }> = [];
+
+  const syncBossQueueToApprovals = async () => {
+    const items = await fridayMailbox.bossQueue.list('pending').catch(() => []);
+    const pendingTaskIds = new Set(items.map((i) => i.mailboxTaskId));
+    for (let i = pendingApprovals.length - 1; i >= 0; i--) {
+      if (pendingApprovals[i].kind === 'awaiting_boss' && !pendingTaskIds.has(pendingApprovals[i].id)) {
+        pendingApprovals.splice(i, 1);
+      }
+    }
+    for (const item of items) {
+      const existing = pendingApprovals.find((p) => p.id === item.mailboxTaskId);
+      if (!existing) {
+        pendingApprovals.push({
+          id: item.mailboxTaskId,
+          queueId: item.id,
+          kind: 'awaiting_boss',
+          summary: item.questionVerbatim,
+          askedAt: item.askedAt,
+          createdAt: Date.parse(item.askedAt) || Date.now(),
+        });
+      } else {
+        existing.queueId = item.id;
+        existing.summary = item.questionVerbatim;
+        existing.askedAt = item.askedAt;
+      }
+    }
+  };
+
   const fridayMailbox = new FridayMailboxService({
     // Keep the [friday-link] prefix at column 0 so CliLogManager routes background notices to /logs bg
     // without corrupting the raw-mode terminal prompt while the user is typing.
     onNotice: (text) => console.log(text),
     onCrucialEvent: (ev) => {
-      if (ev.kind === 'blocked' || ev.kind === 'decision_needed') {
-        if (!pendingApprovals.some((p) => p.id === ev.id)) {
+      if (ev.kind === 'awaiting_boss' || ev.kind === 'blocked' || ev.kind === 'decision_needed') {
+        const existing = pendingApprovals.find((p) => p.id === ev.id);
+        if (!existing) {
           pendingApprovals.push({
             id: ev.id,
+            queueId: ev.queueId,
             kind: ev.kind,
             summary: ev.summary,
             detail: ev.detail,
+            askedAt: ev.askedAt ?? new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
             createdAt: Date.now(),
           });
+        } else {
+          existing.queueId = ev.queueId ?? existing.queueId;
+          existing.summary = ev.summary;
+          if (ev.askedAt) existing.askedAt = ev.askedAt;
+        }
+        if (ev.kind === 'awaiting_boss' && ev.targetChannel !== 'telegram') {
+          console.log(`[friday-link] FRIDAY has a question waiting on you: "${ev.summary.slice(0, 120)}" (Ctrl+A to answer)`);
         }
       }
-      if (!telegram.isConfigured()) return;
-      const header =
-        ev.kind === 'blocked'
-          ? '⛔ FRIDAY Mailbox — Approval Required'
-          : ev.kind === 'decision_needed'
-            ? '❓ FRIDAY Mailbox — Decision Needed'
-            : ev.kind === 'failed'
-              ? '✖ FRIDAY Mailbox — Sweep Failure'
-              : '✅ FRIDAY Mailbox — Task Completed';
-      const parts = [
-        header,
-        `ID: ${ev.id}`,
-        ev.summary,
-        ...(ev.detail ? [`Context: ${ev.detail}`] : []),
-        'Inspect: /friday digest or /friday panel in CLI.',
-      ];
-      void telegram.sendMessage(parts.join('\n')).catch(() => {});
+      relayCrucialMailboxEvent(telegram, fridayMailbox, ev);
     },
   });
+  void syncBossQueueToApprovals();
   const getActiveModelId = () => {
     const last = router.getLastUsedProvider();
     if (last) return `${last.providerId}/${last.modelId}`;
@@ -219,7 +253,7 @@ export async function initJarvisSystem() {
   };
   const handleFridayMessage = createDefaultFridayHandler(router, {
     mailbox: fridayMailbox,
-    getModelId: getActiveModelId,
+    getModelId: () => router.getPreferredModelId('quick') ?? getActiveModelId(),
     repoRoot: resolveWorkspaceRoot(process.cwd()),
     systemPrompt: baseSystemPrompt,
   });
@@ -279,7 +313,8 @@ export async function initJarvisSystem() {
     .use(systemPromptMiddleware(baseSystemPrompt))
     .use(
       groundTruthMiddleware({
-        getModelId: getActiveModelId,
+        getModelId: () => router.getPreferredModelId('general') ?? getActiveModelId(),
+        surface: 'chat',
         repoRoot: resolveWorkspaceRoot(process.cwd()),
         mailbox: fridayMailbox,
       })
@@ -356,6 +391,7 @@ export async function initJarvisSystem() {
     fridayMailbox,
     handleFridayMessage,
     pendingApprovals,
+    syncBossQueueToApprovals,
   };
 }
 
@@ -515,6 +551,54 @@ async function runInteractiveRepl(initialVoiceMode = false) {
   const sys = await initJarvisSystem();
   const cliLogs = new CliLogManager();
   cliLogs.install();
+  void sys.fridayMailbox.touchCliHeartbeat();
+  const cliHeartbeatTimer = setInterval(() => {
+    void sys.fridayMailbox.touchCliHeartbeat();
+  }, 60_000);
+  cliHeartbeatTimer.unref?.();
+
+  const bossSyncTimer = setInterval(() => {
+    void sys.syncBossQueueToApprovals();
+  }, 5000);
+  bossSyncTimer.unref?.();
+
+  let stopTelegramPolling: (() => void) | undefined;
+  if (
+    sys.telegram.isConfigured() &&
+    sys.telegram.hasDefaultChat() &&
+    process.env.TELEGRAM_POLLING_ENABLED !== 'false'
+  ) {
+    let telegramSessionId: string | null =
+      sys.sessionStore.getAllSessions().find((s) => s.title === 'Telegram Chat')?.id ?? null;
+    stopTelegramPolling = sys.telegram.startPolling(async ({ chatId, text, replyToMessageId }) => {
+      const bossAnswer = await sys.fridayMailbox.submitBossAnswer(text, replyToMessageId).catch(() => null);
+      if (bossAnswer) {
+        await sys.syncBossQueueToApprovals();
+        await sys.telegram.sendMessage('✓ Sent your answer to FRIDAY.', { chatId });
+        console.log('[friday-link] Boss answered FRIDAY question via Telegram.');
+        return;
+      }
+
+      if (text === '/start' || text === '/help') {
+        await sys.telegram.sendMessage('JARVIS online. Reply directly to any question, or send a message to chat.', { chatId });
+        return;
+      }
+      if (!telegramSessionId || !sys.sessionStore.getSession(telegramSessionId)) {
+        telegramSessionId = sys.sessionStore.createSession('Telegram Chat').id;
+      }
+      const history = sys.sessionStore.getEffectiveHistory(telegramSessionId).messages;
+      sys.sessionStore.appendMessage(telegramSessionId, { role: 'user', content: text });
+      try {
+        const result = await sys.pipeline.run(text, history, telegramSessionId);
+        const reply = result.response?.trim() || 'No response generated.';
+        sys.sessionStore.appendMessage(telegramSessionId, { role: 'assistant', content: reply });
+        await sys.telegram.sendMessage(reply, { chatId });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await sys.telegram.sendMessage(`Error: ${msg}`, { chatId });
+      }
+    });
+  }
   const voice = new CliVoiceSession();
   const roam = new RoamController({ router: sys.router });
   const roamDesktop = new RoamDesktopClient();
@@ -680,9 +764,12 @@ async function runInteractiveRepl(initialVoiceMode = false) {
         ? `\x1b[38;2;251;191;36m ${gitBranchText}* `
         : `\x1b[38;2;148;163;184m ${gitBranchText} `
       : '';
+    const bossQuestionCount = sys.pendingApprovals.filter((p) => p.kind === 'awaiting_boss').length;
     const approvalPill =
       n > 0
-        ? `\x1b[48;2;180;115;16m\x1b[30m\x1b[1m ⚡ ${n} APPROVAL${n === 1 ? '' : 'S'} (Ctrl+A) \x1b[22m${bg}`
+        ? bossQuestionCount === n
+          ? `\x1b[48;2;14;116;144m\x1b[97m\x1b[1m ● ${n} QUESTION${n === 1 ? '' : 'S'} (Ctrl+A) \x1b[22m${bg}`
+          : `\x1b[48;2;180;115;16m\x1b[30m\x1b[1m ⚡ ${n} WAITING (Ctrl+A) \x1b[22m${bg}`
         : '';
     const pausedMailPill = sys.fridayMailbox.isPaused()
       ? `\x1b[38;2;251;191;36m ⏸ MAIL `
@@ -750,6 +837,7 @@ async function runInteractiveRepl(initialVoiceMode = false) {
       },
     });
     rl = createInput();
+    void sys.fridayMailbox.touchCliHeartbeat();
     if (rawInput === null) {
       break; // Ctrl+C / EOF
     }
@@ -1063,6 +1151,9 @@ async function runInteractiveRepl(initialVoiceMode = false) {
     }
   }
 
+  stopTelegramPolling?.();
+  clearInterval(cliHeartbeatTimer);
+  clearInterval(bossSyncTimer);
   taskbar.stop();
   voice.stop();
   roam.exit();
@@ -1385,7 +1476,9 @@ ${c.bold}Signature Agent Capabilities:${c.reset}
   ${c.yellow}/logs [bg|live]${c.reset}           Inspect compressed turn trace, background logs, or toggle live mode
   ${c.yellow}/jobs${c.reset}                     Inspect background job queue & pending tasks
   ${c.yellow}/tg <msg>|status${c.reset}            Send a message or check Telegram bot status
-  ${c.yellow}/friday [panel|status|sweep|end|pause|resume|send]${c.reset}  FRIDAY <-> JARVIS mailbox & controls
+  ${c.yellow}/friday [panel|digest|status|sweep|note|decide|end|pause|resume|send]${c.reset}  FRIDAY <-> JARVIS mailbox & controls
+  ${c.yellow}/answer [<id>] <reply>${c.reset}    Answer a pending FRIDAY Boss verification question
+  ${c.yellow}/approve${c.reset}                  Review pending mailbox confirmations (Ctrl+A)
   ${c.yellow}/clear${c.reset}                    Clear terminal screen and conversation history
   ${c.yellow}/read <path>${c.reset}              Inspect local files in the workspace
   ${c.yellow}/write <path> <text>${c.reset}      Create or overwrite local files
@@ -1461,25 +1554,69 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
       break;
     }
 
+    case '/answer': {
+      const answerArg = rest.trim();
+      if (!answerArg) {
+        console.log(`${c.yellow}Usage:${c.reset} /answer [<id>] <your reply>\n`);
+        break;
+      }
+      const matched =
+        (await sys.fridayMailbox.submitBossAnswer(`/answer ${answerArg}`)) ??
+        (await sys.fridayMailbox.submitBossAnswer(answerArg));
+      if (!matched) {
+        console.log(`${c.dim}No matching waiting question found.${c.reset}\n`);
+        break;
+      }
+      await sys.syncBossQueueToApprovals();
+      console.log(`\n${c.green}✓ Sent your answer to FRIDAY.${c.reset}\n`);
+      break;
+    }
+
     case '/approve': {
+      rl.close();
+      await sys.syncBossQueueToApprovals();
+      const verbose = rest.includes('--verbose') || /\s-v\b/.test(` ${rest}`);
       if (sys.pendingApprovals.length === 0) {
-        console.log(`\n${c.dim}No pending mailbox confirmations right now.${c.reset}\n`);
+        console.log(`\n${c.dim}Nothing waiting on you right now.${c.reset}\n`);
         break;
       }
       const item = sys.pendingApprovals[0];
-      console.log(`\n${c.yellow}${c.bold}Pending Confirmation (${sys.pendingApprovals.length} queued)${c.reset}`);
-      console.log(`  • ID:      ${c.cyan}${item.id}${c.reset} (${item.kind})`);
-      console.log(`  • Summary: ${item.summary}`);
-      if (item.detail) {
-        console.log(`  • Context: ${c.dim}${item.detail.replace(/\s+/g, ' ').slice(0, 260)}${c.reset}`);
+
+      if (item.kind === 'awaiting_boss') {
+        const replyText = await promptBossQuestionCard({
+          id: item.queueId ?? item.id,
+          mailboxTaskId: item.id,
+          questionVerbatim: item.summary,
+          ageLabel: formatRelativeAge(item.askedAt ?? new Date(item.createdAt).toISOString()),
+          pendingCount: sys.pendingApprovals.length,
+          verbose,
+        });
+        if (!replyText) {
+          console.log(`  ${c.dim}Skipped for now — still waiting (Ctrl+A anytime to answer).${c.reset}\n`);
+          break;
+        }
+        const target = item.queueId ?? item.id;
+        const submitted = await sys.fridayMailbox.submitBossAnswer(`/answer ${target} ${replyText}`);
+        if (submitted) {
+          await sys.syncBossQueueToApprovals();
+          console.log(`${c.green}✓ Sent your answer to FRIDAY.${c.reset}\n`);
+        } else {
+          console.log(`${c.red}✖ Could not deliver reply — question may have already been answered.${c.reset}\n`);
+        }
+        break;
       }
-      console.log();
+
+      console.log(`\n${c.yellow}${c.bold}Approval Needed (${sys.pendingApprovals.length} waiting)${c.reset}`);
+      if (verbose) {
+        console.log(`  ${c.dim}[${item.id} · ${item.kind}]${c.reset}`);
+      }
+      console.log(`  ${item.summary}\n`);
 
       const answers = await askUserQuestion([
         {
           id: 'decision',
           title: 'Mailbox Confirmation',
-          question: `Decision for ${item.id}:`,
+          question: 'How would you like to proceed?',
           options: [
             'Approve (record & notify Friday)',
             'Deny (keep blocked & record)',
@@ -1487,8 +1624,10 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
           ],
         },
       ]);
-      const decision = String(answers.decision ?? '');
-      if (decision.startsWith('Approve')) {
+      const decision = String(answers.decision ?? '').trim();
+      if (!decision || decision === 'Skip for now') {
+        console.log(`  ${c.dim}Skipped for now — still waiting (Ctrl+A anytime to review).${c.reset}\n`);
+      } else if (decision.startsWith('Approve')) {
         sys.pendingApprovals.shift();
         await sys.fridayMailbox.appendBossNote(`Approved ${item.id}: ${item.summary.slice(0, 140)}`).catch(() => {});
         await sys.fridayMailbox.sendToFriday({
@@ -1497,7 +1636,7 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
           replyTo: item.id,
           body: `Approved by Yashasvi regarding ${item.id}. Proceeding notes recorded in shared/boss-notes.md.`,
         }).catch(() => {});
-        console.log(`\n${c.green}✓ Approved ${item.id} — recorded in boss-notes and notified Friday.${c.reset}\n`);
+        console.log(`\n${c.green}✓ Approved and notified FRIDAY.${c.reset}\n`);
       } else if (decision.startsWith('Deny')) {
         sys.pendingApprovals.shift();
         await sys.fridayMailbox.appendBossNote(`Denied ${item.id}: ${item.summary.slice(0, 140)}`).catch(() => {});
@@ -1507,9 +1646,17 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
           replyTo: item.id,
           body: `Denied by Yashasvi regarding ${item.id}. Leaving this blocked.`,
         }).catch(() => {});
-        console.log(`\n${c.yellow}⛔ Denied ${item.id} — kept blocked and notified Friday.${c.reset}\n`);
+        console.log(`\n${c.yellow}⛔ Denied and notified FRIDAY.${c.reset}\n`);
       } else {
-        console.log(`\n${c.dim}Skipped — still queued (Ctrl+A or /approve to review).${c.reset}\n`);
+        sys.pendingApprovals.shift();
+        await sys.fridayMailbox.appendBossNote(`Decision on ${item.id}: ${decision.slice(0, 180)}`).catch(() => {});
+        await sys.fridayMailbox.sendToFriday({
+          type: 'note',
+          slug: `decision-${item.id.slice(-16)}`,
+          replyTo: item.id,
+          body: `Yashasvi's response (${item.id}): "${decision}"`,
+        }).catch(() => {});
+        console.log(`\n${c.green}✓ Sent your response to FRIDAY.${c.reset}\n`);
       }
       break;
     }
@@ -1520,6 +1667,7 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
       const action = (parts[0] || 'status').toLowerCase();
 
       if (action === 'panel') {
+        rl.close();
         const st = await sys.fridayMailbox.getStatus();
         const paused = sys.fridayMailbox.isPaused();
         const recent = await sys.fridayMailbox.getRecentArchivedOutbox(2);
@@ -1591,7 +1739,7 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
         break;
       }
 
-      if (action === 'note' || action === 'decide') {
+      if (action === 'note') {
         const noteText = parts.slice(1).join(' ').trim();
         if (!noteText) {
           console.log(`${c.yellow}Usage:${c.reset} /friday note <standing instruction for chat & mail>\n`);
@@ -1599,6 +1747,17 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
         }
         await sys.fridayMailbox.appendBossNote(noteText);
         console.log(`\n${c.green}✓ Saved standing boss instruction to shared/boss-notes.md.${c.reset}\n`);
+        break;
+      }
+
+      if (action === 'decide') {
+        const decisionText = parts.slice(1).join(' ').trim();
+        if (!decisionText) {
+          console.log(`${c.yellow}Usage:${c.reset} /friday decide <agreed decision across chat & mail>\n`);
+          break;
+        }
+        await sys.fridayMailbox.appendDecision(decisionText);
+        console.log(`\n${c.green}✓ Recorded standing decision to shared/decisions.md.${c.reset}\n`);
         break;
       }
 
@@ -1624,15 +1783,25 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
         break;
       }
 
-      if (action === 'status' || !sub) {
+      if (action === 'status' || action === '--verbose' || action === '-v' || !sub) {
+        const verbose = parts.includes('--verbose') || parts.includes('-v');
         const st = await sys.fridayMailbox.getStatus();
+        const pendingQuestions = await sys.fridayMailbox.bossQueue.list('pending');
         const paused = sys.fridayMailbox.isPaused();
-        console.log(`\n${c.cyan}${c.bold}FRIDAY ↔ JARVIS Mailbox (Spec v1)${c.reset}`);
-        console.log(`  • Repo: ${c.dim}${st.rootDir}${c.reset} ${st.isGitRepo ? `${c.green}(git)${c.reset}` : `${c.yellow}(local only)${c.reset}`}`);
-        console.log(`  • Auto-Reply: ${paused ? `${c.yellow}PAUSED${c.reset}` : `${c.green}ACTIVE${c.reset}`}  ${c.dim}(turns: ${sys.fridayMailbox.getAutoReplyCount()}/${sys.fridayMailbox.getMaxAutoReplies()} · sweep: every ${sys.fridayMailbox.getSweepIntervalMinutes()}m)${c.reset}`);
-        console.log(`  • Outbox (Friday → JARVIS, pending): ${c.yellow}${st.outboxPending.length}${c.reset}  ${c.dim}(archived: ${st.archivedOutboxCount})${c.reset}`);
-        console.log(`  • Inbox  (JARVIS → Friday, pending): ${c.cyan}${st.inboxPending.length}${c.reset}  ${c.dim}(archived: ${st.archivedInboxCount})${c.reset}`);
-        console.log(`  • Controls: ${c.dim}/friday panel · /friday end · /friday pause · /friday sweep${c.reset}\n`);
+        const stateLabel = paused ? `${c.yellow}Paused${c.reset}` : `${c.green}Connected${c.reset}`;
+        console.log(`\n${c.cyan}${c.bold}FRIDAY ↔ JARVIS${c.reset} ${c.dim}·${c.reset} ${stateLabel} ${c.dim}· sweep every ${sys.fridayMailbox.getSweepIntervalMinutes()}m${c.reset}`);
+        console.log(
+          `  • Waiting on you: ${pendingQuestions.length > 0 ? `${c.yellow}${pendingQuestions.length} question${pendingQuestions.length === 1 ? '' : 's'}${c.reset} ${c.dim}(Ctrl+A to answer)${c.reset}` : `${c.dim}None${c.reset}`}`
+        );
+        console.log(`  • Unread messages: ${c.yellow}${st.outboxPending.length} from FRIDAY${c.reset} · ${c.cyan}${st.inboxPending.length} awaiting pickup${c.reset}`);
+        if (verbose) {
+          console.log(`  • Repo: ${c.dim}${st.rootDir}${c.reset} ${st.isGitRepo ? `${c.green}(git)${c.reset}` : `${c.yellow}(local only)${c.reset}`}`);
+          console.log(`  • Auto-Reply: ${paused ? 'PAUSED' : 'ACTIVE'} (turns: ${sys.fridayMailbox.getAutoReplyCount()}/${sys.fridayMailbox.getMaxAutoReplies()}) · Archived: in=${st.archivedInboxCount}, out=${st.archivedOutboxCount}`);
+          for (const q of pendingQuestions) {
+            console.log(`  • [${q.id}] ${q.mailboxTaskId} (${formatRelativeAge(q.askedAt)}): "${q.questionVerbatim}"`);
+          }
+        }
+        console.log(`  • Controls: ${c.dim}/friday panel · /friday pause · /friday sweep${verbose ? '' : ' · /friday status --verbose'}${c.reset}\n`);
         break;
       }
 

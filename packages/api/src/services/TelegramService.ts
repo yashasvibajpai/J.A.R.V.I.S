@@ -10,6 +10,10 @@
  * - Error resilient with timeout handling
  */
 
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+
 export interface TelegramConfig {
   botToken?: string;
   defaultChatId?: string | number;
@@ -50,6 +54,7 @@ export interface TelegramUpdate {
     chat: { id: number; type: string };
     date: number;
     text?: string;
+    reply_to_message?: { message_id: number };
   };
 }
 
@@ -58,6 +63,7 @@ export interface InboundTelegramMessage {
   messageId: number;
   text: string;
   username?: string;
+  replyToMessageId?: number;
 }
 
 const TELEGRAM_MAX_LENGTH = 4000;
@@ -217,7 +223,15 @@ export class TelegramService {
    * Helper to retrieve recent updates (useful for finding chat IDs or polling).
    */
   async getUpdates(offset?: number, timeout = 0): Promise<TelegramUpdate[]> {
-    if (!this.isConfigured()) return [];
+    const res = await this.getUpdatesRaw(offset, timeout);
+    return res.updates;
+  }
+
+  private async getUpdatesRaw(
+    offset?: number,
+    timeout = 0
+  ): Promise<{ updates: TelegramUpdate[]; conflict: boolean }> {
+    if (!this.isConfigured()) return { updates: [], conflict: false };
     try {
       const url = new URL(`${this.baseUrl}/getUpdates`);
       if (offset !== undefined) url.searchParams.set('offset', String(offset));
@@ -228,9 +242,15 @@ export class TelegramService {
         signal: AbortSignal.timeout((timeout + 10) * 1000),
       });
       const data = (await response.json()) as TelegramResponse<TelegramUpdate[]>;
-      return data.ok && Array.isArray(data.result) ? data.result : [];
+      if (response.status === 409 || data.error_code === 409) {
+        return { updates: [], conflict: true };
+      }
+      return {
+        updates: data.ok && Array.isArray(data.result) ? data.result : [],
+        conflict: false,
+      };
     } catch {
-      return [];
+      return { updates: [], conflict: false };
     }
   }
 
@@ -266,6 +286,9 @@ export class TelegramService {
         messageId: msg.message_id,
         text: msg.text.trim(),
         username: msg.from?.username,
+        ...(msg.reply_to_message?.message_id !== undefined
+          ? { replyToMessageId: msg.reply_to_message.message_id }
+          : {}),
       });
     }
     return nextOffset;
@@ -278,7 +301,11 @@ export class TelegramService {
    */
   startPolling(
     onMessage: (msg: InboundTelegramMessage) => Promise<void>,
-    options?: { allowedChatIds?: Array<string | number>; pollTimeoutSec?: number }
+    options?: {
+      allowedChatIds?: Array<string | number>;
+      pollTimeoutSec?: number;
+      lockPath?: string | false;
+    }
   ): () => void {
     const allowed = options?.allowedChatIds ?? (this.defaultChatId !== undefined ? [this.defaultChatId] : []);
     if (!this.isConfigured() || allowed.length === 0) {
@@ -286,15 +313,60 @@ export class TelegramService {
       return () => {};
     }
 
+    const lockPath =
+      options?.lockPath === false
+        ? null
+        : (options?.lockPath ?? join(homedir(), '.jarvis', 'telegram-poller.lock'));
+
     let stopped = false;
     let offset: number | undefined;
     const pollTimeoutSec = options?.pollTimeoutSec ?? 25;
 
+    const tryAcquireLock = (): boolean => {
+      if (!lockPath) return true;
+      try {
+        mkdirSync(dirname(lockPath), { recursive: true });
+        if (existsSync(lockPath)) {
+          const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number; updatedAt?: number };
+          if (parsed.pid && parsed.pid !== process.pid && parsed.updatedAt && Date.now() - parsed.updatedAt < 60_000) {
+            try {
+              process.kill(parsed.pid, 0);
+              return false; // Another live JARVIS process owns Telegram polling
+            } catch {
+              // Stale PID — take over
+            }
+          }
+        }
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, updatedAt: Date.now() }), 'utf8');
+        return true;
+      } catch {
+        return true;
+      }
+    };
+
+    const releaseLock = () => {
+      if (!lockPath || !existsSync(lockPath)) return;
+      try {
+        const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number };
+        if (parsed.pid === process.pid) unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+    };
+
     const loop = async () => {
       while (!stopped) {
         try {
-          const updates = await this.getUpdates(offset, pollTimeoutSec);
+          if (!tryAcquireLock()) {
+            await new Promise((r) => setTimeout(r, 10_000));
+            continue;
+          }
+          const { updates, conflict } = await this.getUpdatesRaw(offset, pollTimeoutSec);
           if (stopped) break;
+          if (conflict) {
+            await new Promise((r) => setTimeout(r, 10_000));
+            continue;
+          }
           if (updates.length > 0) {
             const next = await this.processUpdates(updates, onMessage, allowed);
             if (next !== undefined) offset = next;
@@ -304,11 +376,13 @@ export class TelegramService {
           await new Promise((r) => setTimeout(r, 3000));
         }
       }
+      releaseLock();
     };
 
     void loop();
     return () => {
       stopped = true;
+      releaseLock();
     };
   }
 
