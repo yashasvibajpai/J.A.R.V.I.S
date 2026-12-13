@@ -11,6 +11,7 @@ import {
   SLASH_COMMANDS,
   matchSlashCommands,
   formatSuggestionRow,
+  moveWordBoundary,
   stripAnsi,
 } from '../src/cli/slash-autocomplete.js';
 
@@ -114,4 +115,19 @@ test('formatSuggestionRow includes bracketed description and respects max width'
 
   const narrow = formatSuggestionRow(item, false, 20, 40);
   assert.ok(stripAnsi(narrow).length <= 40);
+});
+
+test('moveWordBoundary jumps cleanly across words and /approve matches autocomplete', () => {
+  const sample = 'check git status   now';
+  assert.equal(moveWordBoundary(sample, sample.length, -1), 19);
+  assert.equal(moveWordBoundary(sample, 19, -1), 10);
+  assert.equal(moveWordBoundary(sample, 10, -1), 6);
+  assert.equal(moveWordBoundary(sample, 6, -1), 0);
+
+  assert.equal(moveWordBoundary(sample, 0, 1), 6);
+  assert.equal(moveWordBoundary(sample, 6, 1), 10);
+  assert.equal(moveWordBoundary(sample, 10, 1), 19);
+  assert.equal(moveWordBoundary(sample, 19, 1), sample.length);
+
+  assert.ok(matchSlashCommands('/app').some((m) => m.cmd === '/approve'));
 });

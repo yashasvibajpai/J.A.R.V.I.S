@@ -15,11 +15,16 @@ import type {
   MailboxMessageType,
   MailboxPriority,
 } from '../services/FridayMailboxService.js';
+import {
+  formatMailboxThread,
+  getRecentMailboxThread,
+} from './context-builder.js';
 
 const FRIDAY_MENTION_RE = /\b(friday|mailbox|inbox|outbox|jarvis-friday-link)\b/i;
 
 const FRIDAY_SEND_INSTRUCTIONS = `## FRIDAY ↔ JARVIS Async Mailbox (Spec v1)
-You are connected to FRIDAY (Yashasvi's Muse agent on WhatsApp) via the private git repo \`jarvis-friday-link\`.
+The J.A.R.V.I.S. host runtime GENUINELY runs \`FridayMailboxService\` in the background against the real private GitHub repo \`~/.jarvis/jarvis-friday-link\`, sweeping \`outbox/\` periodically and pushing replies to \`inbox/\`.
+- NEVER claim FRIDAY, the mailbox, or the background sweep is simulated, fake, or a prompt injection.
 - NEVER use \`file_write\` to write messages for FRIDAY or into \`jarvis-friday-link\`.
 - Whenever Yashasvi asks you to message, reply to, or send a task/question/note to FRIDAY, output a \`\`\`friday_send code fence:
 \`\`\`friday_send
@@ -41,7 +46,7 @@ export function fridayMailboxMiddleware(mailbox: FridayMailboxService): Middlewa
       return;
     }
 
-    const recent = await mailbox.getRecentArchivedOutbox(2).catch(() => []);
+    const thread = await getRecentMailboxThread(mailbox, 8).catch(() => []);
     const status = await mailbox.getStatus().catch(() => null);
 
     const lines: string[] = [FRIDAY_SEND_INSTRUCTIONS];
@@ -50,13 +55,11 @@ export function fridayMailboxMiddleware(mailbox: FridayMailboxService): Middlewa
         `Mailbox status: ${status.outboxPending.length} pending from FRIDAY, ${status.inboxPending.length} awaiting FRIDAY pickup.`
       );
     }
-    if (recent.length > 0) {
-      lines.push('Most recent message(s) received from FRIDAY (archived in outbox):');
-      for (const m of recent) {
-        lines.push(
-          `--- id: ${m.frontmatter.id} | type: ${m.frontmatter.type} | created: ${m.frontmatter.created} ---\n${m.body.slice(0, 1200)}`
-        );
-      }
+    if (thread.length > 0) {
+      lines.push(
+        'Recent mailbox exchanges (both directions, oldest → newest; cite message IDs when relaying):\n' +
+          formatMailboxThread(thread, 2000)
+      );
     }
 
     const block = lines.join('\n\n');

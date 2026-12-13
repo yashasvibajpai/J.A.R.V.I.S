@@ -4,13 +4,33 @@ import type { WebSearchService } from '../services/WebSearchService.js';
 import { classifyTask } from './SmartRouter.js';
 import { distillColdContext } from './context-distill.js';
 
-const REALTIME_KEYWORDS = [
-  'latest', 'news', 'today', 'current', 'update', 'breaking',
-  'recent', 'happening', 'who is', 'weather', 'stock', 'price',
+const STRICT_REALTIME_KEYWORDS = [
+  'latest', 'news', 'breaking', 'happening', 'who is', 'weather', 'stock', 'price',
   'search the web', 'look up', 'google', 'browse', 'war', 'conflict',
-  'outages', 'outage', 'downtime', 'last 7 days', 'last week', 'yesterday',
+  'outages', 'outage', 'downtime', 'last 7 days', 'last week',
   'incident', 'breach', 'blackout',
 ];
+
+// Ambiguous adjectives ("current", "update", "recent", "today", "yesterday") only trigger
+// search when paired with a worldly noun so personal queries like "current state of the dreaming doc"
+// never fire Google Search (§9 addendum).
+const QUALIFIED_WORLD_RE =
+  /\b(current|recent|today|today's|yesterday|update|updates)\b[\s\S]{0,30}\b(news|price|prices|stock|market|weather|score|scores|standings|election|ceo|president|minister|war|conflict|outage|outages|release|version|rate|rates|inflation)\b/i;
+
+const EXPLICIT_WEB_SEARCH_RE = /\b(search the web|google|look up online|browse the web)\b/i;
+
+const PERSONAL_OR_SYSTEM_TERM_RE =
+  /\b(friday|mailbox|inbox|outbox|jarvis-friday-link|dreaming\s+doc|my\s+repo|this\s+repo|your\s+(?:model|code|config|branch|commit|state|status|memory)|roam\s+mode|gbrain|obsidian|voicebox)\b/i;
+
+export function shouldTriggerWebSearch(message: string, taskType?: string): boolean {
+  if (EXPLICIT_WEB_SEARCH_RE.test(message)) return true;
+  if (PERSONAL_OR_SYSTEM_TERM_RE.test(message)) return false;
+
+  const lower = message.toLowerCase();
+  if (taskType === 'tool_use') return true;
+  if (STRICT_REALTIME_KEYWORDS.some((k) => lower.includes(k))) return true;
+  return QUALIFIED_WORLD_RE.test(message);
+}
 
 /**
  * Extracts clean, concise search keywords from a conversational prompt by stripping
@@ -70,9 +90,8 @@ export function webSearchMiddleware(
       return await next();
     }
 
-    const lower = message.toLowerCase();
     const taskType = classifyTask(message, ctx.messages);
-    const isRealTimeQuery = taskType === 'tool_use' || REALTIME_KEYWORDS.some((k) => lower.includes(k));
+    const isRealTimeQuery = shouldTriggerWebSearch(message, taskType);
 
     if (isRealTimeQuery) {
       try {
@@ -98,7 +117,7 @@ export function webSearchMiddleware(
         }
 
         if (results.length > 0 || stockData) {
-          let searchBlock = `## Verified Real-Time Web Intelligence (Highest Ground Truth Priority)\n` +
+          let searchBlock = `## Verified Real-Time Web Intelligence [Source: live web search]\n` +
             `The information below was retrieved live from the internet in real time. ` +
             `It reflects verified current developments and MUST serve as your primary source of truth. ` +
             `Always prioritize these live search results over your internal pre-training cutoff or historical knowledge whenever discussing current events, news, companies, executive leadership, or market prices. ` +

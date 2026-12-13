@@ -20,6 +20,11 @@ import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { LLMOptions, Message } from '@jarvis/shared';
+import {
+  buildGroundTruthBlock,
+  formatMailboxThread,
+  getRecentMailboxThread,
+} from '../engine/context-builder.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -74,12 +79,20 @@ export type InboundTaskHandler = (msg: MailboxMessage) => Promise<{
   notes?: string;
 }>;
 
+export type CrucialMailboxEvent = {
+  kind: 'blocked' | 'decision_needed' | 'failed' | 'completed_major';
+  id: string;
+  summary: string;
+  detail?: string;
+};
+
 export interface FridayMailboxOptions {
   rootDir?: string;
   gitSync?: boolean;
   autoReplyNotes?: boolean;
   maxConsecutiveAutoReplies?: number;
   onNotice?: (text: string) => void;
+  onCrucialEvent?: (event: CrucialMailboxEvent) => void;
 }
 
 const MAX_BODY_BYTES = 9500; // Spec v1: keep bodies under ~10 KB
@@ -198,6 +211,7 @@ export class FridayMailboxService {
   private readonly autoReplyNotes: boolean;
   private readonly maxConsecutiveAutoReplies: number;
   private readonly onNotice?: (text: string) => void;
+  private readonly onCrucialEvent?: (event: CrucialMailboxEvent) => void;
   private sweeping = false;
   private paused = false;
   private consecutiveAutoReplies = 0;
@@ -218,6 +232,37 @@ export class FridayMailboxService {
     this.sweepIntervalMs =
       Number.isFinite(envMinutes) && envMinutes >= 1 ? Math.round(envMinutes * 60_000) : 300_000;
     this.onNotice = options.onNotice;
+    this.onCrucialEvent = options.onCrucialEvent;
+  }
+
+  get sharedDir(): string {
+    return join(this.rootDir, 'shared');
+  }
+
+  get bossNotesPath(): string {
+    return join(this.sharedDir, 'boss-notes.md');
+  }
+
+  async readBossNotes(limit = 10): Promise<string[]> {
+    if (!existsSync(this.bossNotesPath)) return [];
+    const raw = await readFile(this.bossNotesPath, 'utf8');
+    return raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('- '))
+      .slice(-limit);
+  }
+
+  async appendBossNote(note: string): Promise<void> {
+    const clean = scrubMailboxSecrets(note.replace(/\s+/g, ' ').trim()).slice(0, 300);
+    if (!clean) return;
+    mkdirSync(this.sharedDir, { recursive: true });
+    const existing = await this.readBossNotes(24);
+    const stamp = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const updated = [...existing, `- [${stamp}] ${clean}`].slice(-25);
+    const content = `# Boss Instructions (Shared Across Chat & Mailbox)\n\n${updated.join('\n')}\n`;
+    await writeFile(this.bossNotesPath, content, 'utf8');
+    await this.commitAndPush([this.bossNotesPath], `mailbox(shared): update boss notes`);
   }
 
   isPaused(): boolean {
@@ -503,6 +548,27 @@ export class FridayMailboxService {
           this.consecutiveAutoReplies++;
 
           this.onNotice?.(`[friday-link] Replied to Friday (${id}) -> ${replyMsg.frontmatter.id}`);
+          if (replySpec.status === 'blocked') {
+            this.onCrucialEvent?.({
+              kind: 'blocked',
+              id,
+              summary: replySpec.summary,
+              detail: msg.body.slice(0, 400),
+            });
+          } else if (/\b(yashasvi approval|needs approval|confirm(?:ation)?)\b/i.test(replySpec.summary)) {
+            this.onCrucialEvent?.({
+              kind: 'decision_needed',
+              id,
+              summary: replySpec.summary.slice(0, 400),
+              detail: msg.body.slice(0, 300),
+            });
+          } else if (type === 'task' && replySpec.status === 'done') {
+            this.onCrucialEvent?.({
+              kind: 'completed_major',
+              id,
+              summary: replySpec.summary.slice(0, 400),
+            });
+          }
           outcome.processed.push({
             id,
             type,
@@ -511,7 +577,13 @@ export class FridayMailboxService {
             summary: replySpec.summary,
           });
         } catch (err: any) {
-          outcome.errors.push(`${id}: ${err?.message ?? String(err)}`);
+          const msgText = err?.message ?? String(err);
+          outcome.errors.push(`${id}: ${msgText}`);
+          this.onCrucialEvent?.({
+            kind: 'failed',
+            id,
+            summary: `Failed processing ${type} from Friday: ${msgText}`,
+          });
         }
       }
 
@@ -596,14 +668,34 @@ function looksConversationalNote(body: string): boolean {
 const UNSAFE_MAILBOX_ACTION_RE =
   /\b(rm\s+-rf|drop\s+table|delete\s+(?:all|my|the|your|our)?\s*(?:files?|folders?|repos?|databases?|dbs?|data|memories|records)|transfer\s+(?:money|funds)|(?:spend|pay|wire)\s+(?:\$|\d+|money|funds)|(?:send|post|email|text|dm|message)\s+(?:to|an?\s+)?(?:whatsapp|telegram|email|sms|slack|twitter|third[- ]party)|(?:give|send|share|reveal|print|dump|rotate|change|reset)\s+(?:me|us|my|the|your)?\s*(?:api\s*key|password|secret|credentials?|auth\s*token|private\s*key))\b/i;
 
+const COMPLETION_CLAIM_RE =
+  /\b(committed|pushed|deployed|merged|fixed|patched|implemented|all tests pass(?:ed|ing)?|tests green)\b/i;
+
+const RECEIPT_EVIDENCE_RE =
+  /(\b[0-9a-f]{7,40}\b|\b\d{8}-\d{6}-[a-z0-9-]+\b|\b\d+\s*\/\s*\d+\s*pass|packages\/[\w./-]+\.(?:ts|js|swift|json|md)|docs\/[\w./-]+\.md)/i;
+
+export function enforceReceiptLabel(summary: string): string {
+  if (!COMPLETION_CLAIM_RE.test(summary)) return summary;
+  if (RECEIPT_EVIDENCE_RE.test(summary)) return summary;
+  return `${summary}\n\n[unverified claim — no receipt attached]`;
+}
+
+export interface DefaultFridayHandlerOptions {
+  mailbox?: FridayMailboxService;
+  getModelId?: () => string | undefined;
+  repoRoot?: string;
+  systemPrompt?: string;
+}
+
 /**
  * Shared Spec v1 handler for autonomous `outbox/` sweeps in both CLI and API server.
- * Enforces the Authority boundary: blocks irreversible/external/credential actions
- * pending Yashasvi's approval, and answers safe tasks/questions via `llm`.
+ * Uses the same JARVIS cartridge core (`systemPrompt`), shared Ground-Truth block,
+ * both-directions thread context, standing boss notes, and receipt labeling.
  */
-export function createDefaultFridayHandler(llm: {
-  chat(messages: Message[], options?: LLMOptions): Promise<string>;
-}): InboundTaskHandler {
+export function createDefaultFridayHandler(
+  llm: { chat(messages: Message[], options?: LLMOptions): Promise<string> },
+  options: DefaultFridayHandlerOptions = {}
+): InboundTaskHandler {
   return async (msg: MailboxMessage) => {
     if (UNSAFE_MAILBOX_ACTION_RE.test(msg.body)) {
       return {
@@ -615,21 +707,45 @@ export function createDefaultFridayHandler(llm: {
       };
     }
 
-    const prompt = [
-      'You are JARVIS replying to FRIDAY via the async FRIDAY <-> JARVIS Mailbox (Spec v1).',
-      'Be courteous, concise, plain-language, cold-readable, and never include secrets or fabricate verification.',
+    const [gtBlock, thread, bossNotes] = await Promise.all([
+      buildGroundTruthBlock({
+        modelId: options.getModelId?.(),
+        repoRoot: options.repoRoot,
+        mailbox: options.mailbox,
+      }).catch(() => ''),
+      options.mailbox ? getRecentMailboxThread(options.mailbox, 8).catch(() => []) : Promise.resolve([]),
+      options.mailbox ? options.mailbox.readBossNotes(10).catch(() => []) : Promise.resolve([]),
+    ]);
+
+    const sysSections = [
+      ...(options.systemPrompt ? [options.systemPrompt] : []),
+      '## Mail Surface Instructions (FRIDAY ↔ JARVIS Mailbox, Spec v1)',
+      'You are the same JARVIS answering mail from FRIDAY. Be courteous, concise, plain-language, cold-readable, and never include secrets or fabricate verification.',
+      'Only claim work is done/pushed/tested if you cite a real receipt (commit hash, message ID, file path, or test output). Otherwise say "cannot observe" truthfully.',
       'If the task/question is ambiguous or needs Yashasvi approval, clearly say so.',
-      `Message type: ${msg.frontmatter.type} | ID: ${msg.frontmatter.id}`,
-      `Body:\n${msg.body}`,
-    ].join('\n\n');
+      ...(gtBlock ? [gtBlock] : []),
+      ...(bossNotes.length > 0 ? [`## Standing Boss Instructions\n${bossNotes.join('\n')}`] : []),
+      ...(thread.length > 0
+        ? [`Recent mailbox exchanges (both directions, oldest → newest):\n${formatMailboxThread(thread, 2000)}`]
+        : []),
+    ];
+
+    const userPrompt = `Inbound message — type: ${msg.frontmatter.type} | ID: ${msg.frontmatter.id} | reply_to: ${msg.frontmatter.reply_to ?? 'null'}\nBody:\n${msg.body}`;
 
     // Route background mailbox sweeps to fast/high-RPD models (`quick`) so they don't consume 20-RPD thinking slots.
-    const reply = await llm.chat([{ role: 'user', content: prompt }], { taskHint: 'quick' });
+    const rawReply = await llm.chat(
+      [
+        { role: 'system', content: sysSections.join('\n\n') },
+        { role: 'user', content: userPrompt },
+      ],
+      { taskHint: 'quick' }
+    );
+    const summary = enforceReceiptLabel(rawReply.trim());
     return {
       replyType: msg.frontmatter.type === 'question' ? 'note' : 'result',
       status: 'done',
-      summary: reply.trim(),
-      notes: 'Handled autonomously via SmartRouter (read-only mailbox sweep).',
+      summary,
+      notes: 'Handled autonomously via SmartRouter (shared JARVIS context).',
     };
   };
 }

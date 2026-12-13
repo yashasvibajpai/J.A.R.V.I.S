@@ -7,6 +7,7 @@
  * completion, Enter execution, Esc dismissal, and non-slash input history.
  */
 
+import { execFileSync } from 'node:child_process';
 import readline from 'node:readline';
 import { c } from './terminal-ui.js';
 
@@ -68,7 +69,8 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: '/write', args: '<path> <text>', insertText: '/write ', description: 'Create or overwrite a local file', hasArgs: true },
   { cmd: '/pdf', args: '<file> <text>', insertText: '/pdf ', description: 'Compile Markdown into a PDF document', hasArgs: true },
   { cmd: '/tg', args: '<msg>|status', insertText: '/tg ', description: 'Send Telegram message or check status', hasArgs: true },
-  { cmd: '/friday', args: '[panel|status|sweep [min]|end|pause|resume]', insertText: '/friday ', description: 'FRIDAY <-> JARVIS mailbox & control panel', hasArgs: true },
+  { cmd: '/friday', args: '[panel|digest|status|sweep [min]|note|end|pause|resume]', insertText: '/friday ', description: 'FRIDAY <-> JARVIS mailbox & control panel', hasArgs: true },
+  { cmd: '/approve', insertText: '/approve', description: 'Review pending mailbox confirmations (Ctrl+A)' },
   { cmd: '/exec', args: '<command>', insertText: '/exec ', description: 'Execute shell command with confirmation', hasArgs: true },
   { cmd: '/clear', insertText: '/clear', description: 'Clear screen and conversation history' },
   { cmd: '/help', insertText: '/help', description: 'Show full command guide' },
@@ -175,12 +177,136 @@ export function formatSuggestionRow(
 }
 
 /**
- * Prompts the user for one line with live `/` slash-command autocomplete
- * dropdown and ↑/↓ input history. Returns `null` on Ctrl+C / EOF.
+ * Finds the previous or next word boundary in `text` from `cursor`.
+ */
+export function moveWordBoundary(text: string, cursor: number, dir: -1 | 1): number {
+  if (dir === -1) {
+    let i = Math.max(0, Math.min(text.length, cursor));
+    while (i > 0 && /\s/.test(text[i - 1])) i--;
+    while (i > 0 && !/\s/.test(text[i - 1])) i--;
+    return i;
+  }
+  let i = Math.max(0, Math.min(text.length, cursor));
+  while (i < text.length && !/\s/.test(text[i])) i++;
+  while (i < text.length && /\s/.test(text[i])) i++;
+  return i;
+}
+
+function copyToClipboard(text: string): void {
+  if (!text) return;
+  try {
+    execFileSync('pbcopy', [], { input: text, timeout: 1500 });
+  } catch {
+    // Non-macOS or clipboard unavailable; kill buffer still works
+  }
+}
+
+function readFromClipboard(): string {
+  try {
+    return execFileSync('pbpaste', [], { encoding: 'utf8', timeout: 1500 });
+  } catch {
+    return '';
+  }
+}
+
+export interface TaskbarContent {
+  left: string;
+  right: string;
+  /** Truecolor/ANSI background escape (default: deep slate navy). */
+  bgAnsi?: string;
+}
+
+export interface PromptAutocompleteOptions {
+  /** Optional 1-line status bar rendered below the prompt when no dropdown is visible. */
+  getStatusLine?: () => string;
+  /** Optional solid full-width taskbar pinned to the bottom row of the terminal. */
+  getTaskbar?: () => TaskbarContent;
+  /** Hotkey action returning a slash command to run immediately when pressed on an empty line. */
+  onEmptyCtrlHotkey?: (keyName: string) => string | null;
+}
+
+const DEFAULT_TASKBAR_BG = '\x1b[48;2;15;30;52m';
+
+function paintBottomTaskbar(bar: TaskbarContent, cols: number, rows: number): void {
+  const bg = bar.bgAnsi ?? DEFAULT_TASKBAR_BG;
+  const leftLen = stripAnsi(bar.left).length;
+  const rightLen = stripAnsi(bar.right).length;
+  const gap = Math.max(1, cols - leftLen - rightLen);
+  const fullLine = `${bg}${bar.left}${' '.repeat(gap)}${bar.right}\x1b[0m`;
+  // Save cursor (DECSC), jump to reserved bottom row, write solid full-width bar, restore cursor (DECRC)
+  process.stdout.write(`\x1b7\x1b[${rows};1H\x1b[2K${fullLine}\x1b8`);
+}
+
+function clearBottomTaskbar(rows: number): void {
+  process.stdout.write(`\x1b7\x1b[${rows};1H\x1b[2K\x1b8`);
+}
+
+/**
+ * Persistent full-width bottom taskbar using VT100 scroll region (DECSTBM).
+ * Reserves the terminal's bottom row exclusively for the taskbar while keeping
+ * normal scrolling, prompts, and native scrollback intact in rows 1..(rows - 1).
+ */
+export class TerminalTaskbar {
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private active = false;
+  private onResize = () => {
+    if (!this.active) return;
+    this.applyRegionAndPaint();
+  };
+
+  constructor(private readonly getContent: () => TaskbarContent) {}
+
+  start(): void {
+    if (this.active || !process.stdin.isTTY || !process.stdout.isTTY) return;
+    this.active = true;
+    // Guarantee at least one free row below the current cursor before reserving row `rows`
+    process.stdout.write('\n\x1b[1A');
+    this.applyRegionAndPaint();
+    process.stdout.on('resize', this.onResize);
+    this.timer = setInterval(() => this.refresh(), 1500);
+    this.timer.unref?.();
+  }
+
+  private applyRegionAndPaint(): void {
+    const rows = Math.max(6, process.stdout.rows || 24);
+    const cols = Math.max(40, process.stdout.columns || 80);
+    // DECSTBM resets cursor to (1,1), so wrap with DECSC/DECRC (\x1b7 / \x1b8)
+    process.stdout.write(`\x1b7\x1b[1;${rows - 1}r\x1b8`);
+    paintBottomTaskbar(this.getContent(), cols, rows);
+  }
+
+  refresh(): void {
+    if (!this.active || !process.stdout.isTTY) return;
+    const rows = Math.max(6, process.stdout.rows || 24);
+    const cols = Math.max(40, process.stdout.columns || 80);
+    paintBottomTaskbar(this.getContent(), cols, rows);
+  }
+
+  stop(): void {
+    if (!this.active) return;
+    this.active = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    process.stdout.removeListener('resize', this.onResize);
+    if (process.stdout.isTTY) {
+      const rows = Math.max(6, process.stdout.rows || 24);
+      process.stdout.write(`\x1b7\x1b[r\x1b[${rows};1H\x1b[2K\x1b8`);
+    }
+  }
+}
+
+/**
+ * Prompts the user for one line with live `/` slash-command autocomplete,
+ * word navigation, Shift-arrow selection, clipboard cut/copy/paste,
+ * optional 1-line live status strip, and ↑/↓ input history.
+ * Returns `null` on Ctrl+C (no selection) / EOF.
  */
 export async function promptWithAutocomplete(
   prompt: string,
-  commandHistory: string[] = []
+  commandHistory: string[] = [],
+  options: PromptAutocompleteOptions = {}
 ): Promise<string | null> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -203,12 +329,45 @@ export async function promptWithAutocomplete(
   return new Promise<string | null>((resolve) => {
     let buffer = '';
     let cursor = 0;
+    let selAnchor: number | null = null;
+    let killBuffer = '';
+    let statusFlash = '';
     let selectedIndex = 0;
     let dismissed = false;
     let renderedDropdownLines = 0;
     let historyPos = commandHistory.length;
     let draftBeforeHistory = '';
     let settled = false;
+
+    const getSelection = (): { start: number; end: number } | null => {
+      if (selAnchor === null || selAnchor === cursor) return null;
+      return selAnchor < cursor
+        ? { start: selAnchor, end: cursor }
+        : { start: cursor, end: selAnchor };
+    };
+
+    const clearSelection = () => {
+      selAnchor = null;
+    };
+
+    const deleteSelection = (): boolean => {
+      const sel = getSelection();
+      if (!sel) return false;
+      buffer = buffer.slice(0, sel.start) + buffer.slice(sel.end);
+      cursor = sel.start;
+      selAnchor = null;
+      return true;
+    };
+
+    const renderInputWithSelection = (): string => {
+      const sel = getSelection();
+      if (!sel) return buffer;
+      return (
+        buffer.slice(0, sel.start) +
+        `\x1b[7m${buffer.slice(sel.start, sel.end)}\x1b[27m` +
+        buffer.slice(sel.end)
+      );
+    };
 
     readline.emitKeypressEvents(process.stdin);
     const wasRaw = process.stdin.isRaw;
@@ -231,10 +390,10 @@ export async function promptWithAutocomplete(
         selectedIndex = Math.max(0, matches.length - 1);
       }
 
-      // 1. Render main prompt + input line
-      process.stdout.write(`\r${prompt}${buffer}\x1b[K`);
+      // 1. Render main prompt + input line (with optional reverse-video selection highlight)
+      process.stdout.write(`\r${prompt}${renderInputWithSelection()}\x1b[K`);
 
-      // 2. Render dropdown below if matches exist, or clear stale lines
+      // 2. Render dropdown below if matches exist, else optional 1-line status strip
       if (matches.length > 0) {
         const cmdColWidth = Math.min(
           34,
@@ -250,19 +409,40 @@ export async function promptWithAutocomplete(
         process.stdout.write('\n' + lines.map((l) => `${l}\x1b[K`).join('\n') + '\x1b[0J');
         renderedDropdownLines = lines.length;
         process.stdout.write(`\x1b[${renderedDropdownLines}A`);
-      } else if (renderedDropdownLines > 0) {
-        process.stdout.write('\n\x1b[0J\x1b[1A');
-        renderedDropdownLines = 0;
+      } else {
+        const statusLine = statusFlash || options.getStatusLine?.() || '';
+        if (statusLine) {
+          process.stdout.write(`\n${statusLine}\x1b[K\x1b[0J`);
+          renderedDropdownLines = 1;
+          process.stdout.write('\x1b[1A');
+        } else if (renderedDropdownLines > 0) {
+          process.stdout.write('\n\x1b[0J\x1b[1A');
+          renderedDropdownLines = 0;
+        }
       }
 
       // 3. Position cursor accurately on the prompt line
       const targetCol = promptVisibleLen + cursor;
       process.stdout.write(targetCol > 0 ? `\r\x1b[${targetCol}C` : '\r');
+
+      // 4. Optional one-shot taskbar refresh when not using persistent TerminalTaskbar
+      if (options.getTaskbar) {
+        const rows = Math.max(6, process.stdout.rows || 24);
+        paintBottomTaskbar(options.getTaskbar(), cols, rows);
+      }
     };
+
+    const statusTimer = options.getStatusLine
+      ? setInterval(() => {
+          if (!settled) render();
+        }, 1500)
+      : null;
+    statusTimer?.unref?.();
 
     const finish = (value: string | null) => {
       if (settled) return;
       settled = true;
+      if (statusTimer) clearInterval(statusTimer);
       clearDropdown();
       process.stdout.write('\r\n');
       process.stdin.removeListener('keypress', onKeypress);
@@ -273,10 +453,55 @@ export async function promptWithAutocomplete(
 
     const onKeypress = (str: string, key: readline.Key) => {
       if (!key) return;
+      statusFlash = '';
 
-      // Ctrl+C -> abort
+      // Ctrl+C -> if text selected, copy to clipboard; otherwise abort
       if (key.ctrl && key.name === 'c') {
+        const sel = getSelection();
+        if (sel) {
+          const copied = buffer.slice(sel.start, sel.end);
+          killBuffer = copied;
+          copyToClipboard(copied);
+          statusFlash = `  ${c.dim}Copied ${copied.length} char(s)${c.reset}`;
+          render();
+          return;
+        }
         finish(null);
+        return;
+      }
+
+      // Ctrl+X -> cut selection (or whole line) to clipboard
+      if (key.ctrl && key.name === 'x') {
+        const sel = getSelection();
+        const cutText = sel ? buffer.slice(sel.start, sel.end) : buffer;
+        if (cutText) {
+          killBuffer = cutText;
+          copyToClipboard(cutText);
+          if (sel) {
+            deleteSelection();
+          } else {
+            buffer = '';
+            cursor = 0;
+            clearSelection();
+          }
+          statusFlash = `  ${c.dim}Cut ${cutText.length} char(s)${c.reset}`;
+          render();
+        }
+        return;
+      }
+
+      // Ctrl+V / Ctrl+Y -> paste from clipboard (fallback to killBuffer)
+      if (key.ctrl && (key.name === 'v' || key.name === 'y')) {
+        const pastedRaw = key.name === 'v' ? readFromClipboard() || killBuffer : killBuffer || readFromClipboard();
+        const pasted = pastedRaw.replace(/[\r\n]+/g, ' ');
+        if (pasted) {
+          deleteSelection();
+          buffer = buffer.slice(0, cursor) + pasted + buffer.slice(cursor);
+          cursor += pasted.length;
+          selectedIndex = 0;
+          dismissed = false;
+          render();
+        }
         return;
       }
 
@@ -284,6 +509,15 @@ export async function promptWithAutocomplete(
       if (key.ctrl && key.name === 'd' && buffer.length === 0) {
         finish(null);
         return;
+      }
+
+      // Empty-line hotkeys (e.g. Ctrl+A -> /approve, Ctrl+F -> /friday panel)
+      if (key.ctrl && buffer.length === 0 && options.onEmptyCtrlHotkey && key.name) {
+        const cmd = options.onEmptyCtrlHotkey(key.name);
+        if (cmd) {
+          finish(cmd);
+          return;
+        }
       }
 
       const matches = getMatches();
@@ -361,37 +595,65 @@ export async function promptWithAutocomplete(
         return;
       }
 
-      if (key.name === 'left') {
-        if (cursor > 0) {
-          cursor--;
-          render();
+      if (key.name === 'left' || (key.meta && key.name === 'b')) {
+        const isWord = Boolean(key.meta || key.ctrl);
+        if (key.shift) {
+          if (selAnchor === null) selAnchor = cursor;
+        } else {
+          clearSelection();
         }
+        cursor = isWord ? moveWordBoundary(buffer, cursor, -1) : Math.max(0, cursor - 1);
+        render();
         return;
       }
 
-      if (key.name === 'right') {
-        if (cursor < buffer.length) {
-          cursor++;
-          render();
+      if (key.name === 'right' || (key.meta && key.name === 'f')) {
+        const isWord = Boolean(key.meta || key.ctrl);
+        if (key.shift) {
+          if (selAnchor === null) selAnchor = cursor;
+        } else {
+          clearSelection();
         }
+        cursor = isWord ? moveWordBoundary(buffer, cursor, 1) : Math.min(buffer.length, cursor + 1);
+        render();
         return;
       }
 
       if (key.name === 'home' || (key.ctrl && key.name === 'a')) {
+        if (key.shift) {
+          if (selAnchor === null) selAnchor = cursor;
+        } else {
+          clearSelection();
+        }
         cursor = 0;
         render();
         return;
       }
 
       if (key.name === 'end' || (key.ctrl && key.name === 'e')) {
+        if (key.shift) {
+          if (selAnchor === null) selAnchor = cursor;
+        } else {
+          clearSelection();
+        }
         cursor = buffer.length;
         render();
         return;
       }
 
+      if (key.ctrl && key.name === 'k') {
+        killBuffer = buffer.slice(cursor);
+        buffer = buffer.slice(0, cursor);
+        clearSelection();
+        render();
+        return;
+      }
+
       if (key.ctrl && key.name === 'u') {
-        buffer = '';
+        killBuffer = buffer.slice(0, cursor);
+        buffer = buffer.slice(cursor);
         cursor = 0;
+        clearSelection();
         selectedIndex = 0;
         dismissed = false;
         render();
@@ -399,11 +661,12 @@ export async function promptWithAutocomplete(
       }
 
       if (key.ctrl && key.name === 'w') {
-        const before = buffer.slice(0, cursor).replace(/\s+$/, '');
-        const lastSpace = before.lastIndexOf(' ');
-        const newCursor = lastSpace === -1 ? 0 : lastSpace + 1;
-        buffer = buffer.slice(0, newCursor) + buffer.slice(cursor);
-        cursor = newCursor;
+        if (!deleteSelection()) {
+          const newCursor = moveWordBoundary(buffer, cursor, -1);
+          killBuffer = buffer.slice(newCursor, cursor);
+          buffer = buffer.slice(0, newCursor) + buffer.slice(cursor);
+          cursor = newCursor;
+        }
         selectedIndex = 0;
         dismissed = false;
         render();
@@ -411,29 +674,30 @@ export async function promptWithAutocomplete(
       }
 
       if (key.name === 'backspace') {
-        if (cursor > 0) {
+        if (!deleteSelection() && cursor > 0) {
           buffer = buffer.slice(0, cursor - 1) + buffer.slice(cursor);
           cursor--;
-          selectedIndex = 0;
-          dismissed = false;
-          render();
         }
+        selectedIndex = 0;
+        dismissed = false;
+        render();
         return;
       }
 
       if (key.name === 'delete') {
-        if (cursor < buffer.length) {
+        if (!deleteSelection() && cursor < buffer.length) {
           buffer = buffer.slice(0, cursor) + buffer.slice(cursor + 1);
-          selectedIndex = 0;
-          dismissed = false;
-          render();
         }
+        selectedIndex = 0;
+        dismissed = false;
+        render();
         return;
       }
 
       // Printable character(s) — also handles paste
       if (str && !key.ctrl && !key.meta) {
         const printable = str.replace(/[\r\n]+/g, ' ');
+        deleteSelection();
         buffer = buffer.slice(0, cursor) + printable + buffer.slice(cursor);
         cursor += printable.length;
         selectedIndex = 0;

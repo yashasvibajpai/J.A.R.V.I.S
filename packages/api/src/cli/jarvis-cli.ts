@@ -66,6 +66,19 @@ import {
   fridayMailboxMiddleware,
   fridayActionMiddleware,
 } from '../engine/friday-middleware.js';
+import { ApprovalGate } from '../services/ApprovalGate.js';
+import { ToolExecutor, resolveWorkspaceRoot } from '../services/ToolExecutor.js';
+import {
+  toolPromptMiddleware,
+  toolActionMiddleware,
+} from '../engine/tool-middleware.js';
+import {
+  buildMailboxDigest,
+  formatMailboxThread,
+  getGitGroundTruth,
+  getRecentMailboxThread,
+  groundTruthMiddleware,
+} from '../engine/context-builder.js';
 import { ResearchEngine } from '../engine/ResearchEngine.js';
 import { JobRunner, reminderHandler } from '../engine/JobRunner.js';
 import { RoamController, parseRoamInput } from '../engine/RoamEngine.js';
@@ -74,7 +87,7 @@ import type { Message } from '@jarvis/shared';
 import { researchState, researchUsageSummary, showResearchDashboard } from './research-dashboard.js';
 import { isResearchDocumentHelp, showResearchDocumentHelp } from './research-document-help.js';
 import { handleResearchWorkspaceCommand, printResearchText } from './research-workspace-cli.js';
-import { promptWithAutocomplete } from './slash-autocomplete.js';
+import { promptWithAutocomplete, TerminalTaskbar } from './slash-autocomplete.js';
 
 import {
   c,
@@ -84,6 +97,7 @@ import {
   askUserQuestion,
   JARVIS_TIPS,
   MarkdownStreamRenderer,
+  renderMarkdownToAnsi,
   CliLogManager,
   type QuestionTab,
 } from './terminal-ui.js';
@@ -161,12 +175,54 @@ export async function initJarvisSystem() {
 
   // ── Job Queue & Runner + FRIDAY Mailbox ───────────────────────────────────
   const telegram = new TelegramService();
+  const pendingApprovals: Array<{ id: string; kind: string; summary: string; detail?: string; createdAt: number }> = [];
   const fridayMailbox = new FridayMailboxService({
     // Keep the [friday-link] prefix at column 0 so CliLogManager routes background notices to /logs bg
     // without corrupting the raw-mode terminal prompt while the user is typing.
     onNotice: (text) => console.log(text),
+    onCrucialEvent: (ev) => {
+      if (ev.kind === 'blocked' || ev.kind === 'decision_needed') {
+        if (!pendingApprovals.some((p) => p.id === ev.id)) {
+          pendingApprovals.push({
+            id: ev.id,
+            kind: ev.kind,
+            summary: ev.summary,
+            detail: ev.detail,
+            createdAt: Date.now(),
+          });
+        }
+      }
+      if (!telegram.isConfigured()) return;
+      const header =
+        ev.kind === 'blocked'
+          ? '⛔ FRIDAY Mailbox — Approval Required'
+          : ev.kind === 'decision_needed'
+            ? '❓ FRIDAY Mailbox — Decision Needed'
+            : ev.kind === 'failed'
+              ? '✖ FRIDAY Mailbox — Sweep Failure'
+              : '✅ FRIDAY Mailbox — Task Completed';
+      const parts = [
+        header,
+        `ID: ${ev.id}`,
+        ev.summary,
+        ...(ev.detail ? [`Context: ${ev.detail}`] : []),
+        'Inspect: /friday digest or /friday panel in CLI.',
+      ];
+      void telegram.sendMessage(parts.join('\n')).catch(() => {});
+    },
   });
-  const handleFridayMessage = createDefaultFridayHandler(router);
+  const getActiveModelId = () => {
+    const last = router.getLastUsedProvider();
+    if (last) return `${last.providerId}/${last.modelId}`;
+    const cap = router.getCapabilities();
+    return cap.providerId && cap.modelId ? `${cap.providerId}/${cap.modelId}` : undefined;
+  };
+  const handleFridayMessage = createDefaultFridayHandler(router, {
+    mailbox: fridayMailbox,
+    getModelId: getActiveModelId,
+    repoRoot: resolveWorkspaceRoot(process.cwd()),
+    systemPrompt: baseSystemPrompt,
+  });
 
   const jobQueue = new SQLiteJobQueue(resolve(dataDir, 'jobs.db'));
   const jobRunner = new JobRunner(
@@ -198,10 +254,38 @@ export async function initJarvisSystem() {
   // Resume unfinished research independently of the REPL.
   researchEngine.start();
 
+  const approvalGate = new ApprovalGate({
+    onRequestApproval: async (req) => {
+      const tierBadge = req.tier === 'high_risk' ? 'HIGH RISK' : 'MUTATE';
+      const answers = await askUserQuestion([
+        {
+          id: 'approve',
+          title: `Tool Approval (${tierBadge})`,
+          question: `Allow JARVIS to run once?\n  ${req.summary}`,
+          options: ['Allow once', 'Deny'],
+        },
+      ]);
+      return answers.approve === 'Allow once';
+    },
+  });
+  const toolExecutor = new ToolExecutor({
+    workspaceRoot: resolveWorkspaceRoot(process.cwd()),
+    extraAllowedRoots: [fridayMailbox.rootDir],
+    approvalGate,
+  });
+
   // Assemble CLI Message Pipeline
   const pipeline = new Pipeline()
     .use(systemPromptMiddleware(baseSystemPrompt))
+    .use(
+      groundTruthMiddleware({
+        getModelId: getActiveModelId,
+        repoRoot: resolveWorkspaceRoot(process.cwd()),
+        mailbox: fridayMailbox,
+      })
+    )
     .use(filePromptMiddleware())
+    .use(toolPromptMiddleware())
     .use(questionPromptMiddleware())
     .use(calendarMiddleware(profileStore))
     .use(profileInjectionMiddleware(profileStore))
@@ -215,6 +299,37 @@ export async function initJarvisSystem() {
     .markLlmBoundary()
     .use(llmCallMiddleware(router))
     // Post-LLM:
+    .use(
+      (() => {
+        let toolSpinner: JarvisSpinner | null = null;
+        return toolActionMiddleware(toolExecutor, {
+          llm: router,
+          maxIterations: 2,
+          onToolStart: (call) => {
+            toolSpinner?.stop(true);
+            toolSpinner = null;
+            process.stdout.write(`${c.dim}▶ ${call.tool}...${c.reset}\n`);
+          },
+          onToolEvent: (res) => {
+            toolSpinner?.stop(true);
+            toolSpinner = null;
+            const icon = res.denied ? `${c.yellow}⛔` : res.ok ? `${c.green}✓` : `${c.red}✖`;
+            const lbl = res.denied ? `denied (${res.tier})` : res.ok ? 'ok' : `exit ${res.exitCode ?? 1}`;
+            const reason = !res.ok ? ` ${c.dim}— ${res.output.split('\n')[0].slice(0, 90)}${c.reset}` : '';
+            process.stdout.write(`${icon} ${res.tool}${c.reset} ${c.dim}(${lbl})${c.reset}${reason}\n`);
+          },
+          onFollowupStart: () => {
+            toolSpinner?.stop(true);
+            toolSpinner = new JarvisSpinner('Summarizing tool output...');
+            toolSpinner.start();
+          },
+          onFollowupEnd: () => {
+            toolSpinner?.stop(true);
+            toolSpinner = null;
+          },
+        });
+      })()
+    )
     .use(fridayActionMiddleware(fridayMailbox))
     .use(fileActionMiddleware(fileService))
     .use(memoryExtractionMiddleware(memoryStore, router, gbrainService))
@@ -240,6 +355,7 @@ export async function initJarvisSystem() {
     telegram,
     fridayMailbox,
     handleFridayMessage,
+    pendingApprovals,
   };
 }
 
@@ -516,6 +632,25 @@ async function runInteractiveRepl(initialVoiceMode = false) {
   let history: Message[] = [];
   const inputHistory: string[] = [];
   let activeReasoningEffort: 'low' | 'medium' | 'high' | undefined = undefined;
+  let lastChatModelLabel = 'ready';
+  let lastSmartZonePct: number | null = null;
+  let activeResearchCount = 0;
+  let gitBranchText = '';
+  let gitDirty = false;
+
+  const refreshGitForTaskbar = () => {
+    void getGitGroundTruth(resolveWorkspaceRoot(process.cwd()))
+      .then((g) => {
+        if (g.branch && g.branch !== 'unknown') {
+          gitBranchText = g.branch;
+          gitDirty = g.dirtyCount > 0;
+        }
+      })
+      .catch(() => {});
+  };
+  refreshGitForTaskbar();
+  const gitRefreshTimer = setInterval(refreshGitForTaskbar, 15_000);
+  gitRefreshTimer.unref?.();
 
   const notified = new Map((await sys.researchEngine.listMissions(100))
     .map(mission => [mission.id, mission.status]));
@@ -523,6 +658,9 @@ async function runInteractiveRepl(initialVoiceMode = false) {
     if (terminalViewOpen) return;
     void sys.researchEngine.listMissions(100).then(missions => {
       if (terminalViewOpen) return;
+      activeResearchCount = missions.filter(
+        (m) => m.status === 'pending' || m.status === 'in_progress' || m.status === 'stopping'
+      ).length;
       for (const mission of missions) {
         const previous = notified.get(mission.id);
         notified.set(mission.id, mission.status);
@@ -534,11 +672,83 @@ async function runInteractiveRepl(initialVoiceMode = false) {
   }, 2500);
   researchNotifications.unref();
 
+  const taskbar = new TerminalTaskbar(() => {
+    const bg = '\x1b[48;2;15;30;52m';
+    const n = sys.pendingApprovals.length;
+    const branchPill = gitBranchText
+      ? gitDirty
+        ? `\x1b[38;2;251;191;36m ${gitBranchText}* `
+        : `\x1b[38;2;148;163;184m ${gitBranchText} `
+      : '';
+    const approvalPill =
+      n > 0
+        ? `\x1b[48;2;180;115;16m\x1b[30m\x1b[1m ⚡ ${n} APPROVAL${n === 1 ? '' : 'S'} (Ctrl+A) \x1b[22m${bg}`
+        : '';
+    const pausedMailPill = sys.fridayMailbox.isPaused()
+      ? `\x1b[38;2;251;191;36m ⏸ MAIL `
+      : '';
+    const roamPill = roam.isActive() ? `\x1b[96m ● ROAM ` : '';
+    const reasonLabel =
+      activeReasoningEffort === 'high'
+        ? 'HI'
+        : activeReasoningEffort === 'medium'
+          ? 'MED'
+          : activeReasoningEffort === 'low'
+            ? 'LOW'
+            : '';
+    const reasonPill = reasonLabel
+      ? `\x1b[48;2;88;28;135m\x1b[97m\x1b[1m ${reasonLabel} \x1b[22m${bg}`
+      : '';
+
+    const left = [
+      `\x1b[48;2;14;116;144m\x1b[97m\x1b[1m ● JARVIS \x1b[22m${bg}`,
+      branchPill,
+      `\x1b[96m ${lastChatModelLabel} `,
+      reasonPill,
+      approvalPill,
+      pausedMailPill,
+      roamPill,
+      `\x1b[38;2;100;116;139m│ \x1b[38;2;94;234;212mCtrl+F\x1b[38;2;148;163;184m Mail \x1b[38;2;100;116;139m│ \x1b[38;2;186;230;253m/roam\x1b[38;2;148;163;184m `,
+    ]
+      .filter(Boolean)
+      .join('');
+
+    const rightParts: string[] = [];
+    if (activeResearchCount > 0) {
+      rightParts.push(`\x1b[38;2;56;189;248m◎ ${activeResearchCount} RESEARCH`);
+    }
+    if (lastSmartZonePct !== null) {
+      const szColor =
+        lastSmartZonePct > 80
+          ? '\x1b[38;2;248;113;113m'
+          : lastSmartZonePct >= 60
+            ? '\x1b[38;2;251;191;36m'
+            : '\x1b[38;2;74;222;128m';
+      rightParts.push(`${szColor}SZ ${lastSmartZonePct}%`);
+    }
+    if (voice.isEnabled()) {
+      rightParts.push(`\x1b[92m● VOICE`);
+    }
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    rightParts.push(`\x1b[38;2;203;213;225m${hh}:${mm}`);
+
+    return { left, right: `${rightParts.join('  ')} \x1b[0m`, bgAnsi: bg };
+  });
+  taskbar.start();
+
   while (true) {
     const voiceBadge = voice.isEnabled() ? `${c.green}🔊 ${c.reset}` : '';
     const promptLabel = `${voiceBadge}${c.cyan}${c.bold}jarvis${c.reset} ${c.gray}❯${c.reset} `;
     rl.close();
-    const rawInput = await promptWithAutocomplete(promptLabel, inputHistory);
+    const rawInput = await promptWithAutocomplete(promptLabel, inputHistory, {
+      onEmptyCtrlHotkey: (keyName) => {
+        if (keyName === 'a' && sys.pendingApprovals.length > 0) return '/approve';
+        if (keyName === 'f') return '/friday panel';
+        return null;
+      },
+    });
     rl = createInput();
     if (rawInput === null) {
       break; // Ctrl+C / EOF
@@ -710,6 +920,11 @@ async function runInteractiveRepl(initialVoiceMode = false) {
         voice.isEnabled() ? (chunk) => voice.pushToken(chunk) : undefined
       );
       if (voice.isEnabled()) voice.endStream();
+      const usedMain = sys.router.getLastUsedProvider();
+      if (usedMain) lastChatModelLabel = `${usedMain.providerId}/${usedMain.modelId}`;
+      if (ctx.metadata.contextBudget?.utilizationPct !== undefined) {
+        lastSmartZonePct = ctx.metadata.contextBudget.utilizationPct;
+      }
       cliLogs.endTurn();
 
       if (!cliLogs.isLiveMode()) {
@@ -804,9 +1019,33 @@ async function runInteractiveRepl(initialVoiceMode = false) {
       sys.sessionStore.appendMessage(session.id, { role: 'user', content: activeQuery });
       sys.sessionStore.appendMessage(session.id, { role: 'assistant', content: fullResponse });
 
-      // Run post-LLM extraction & file/PDF creation asynchronously
+      // Run post-LLM extraction, tool execution & file/PDF creation
       ctx.response = fullResponse;
-      await sys.pipeline.runPostLlm(ctx);
+      rl.pause();
+      try {
+        await sys.pipeline.runPostLlm(ctx);
+      } finally {
+        rl.resume();
+      }
+
+      if (Array.isArray(ctx.metadata.toolResults) && ctx.metadata.toolResults.length > 0) {
+        const results = ctx.metadata.toolResults as Array<{ tool: string; ok: boolean; denied?: boolean; tier: string; exitCode?: number }>;
+        const summary = results
+          .map((r) => {
+            const icon = r.denied ? `${c.yellow}⛔` : r.ok ? `${c.green}✓` : `${c.red}✖`;
+            const lbl = r.denied ? `denied (${r.tier})` : r.ok ? 'ok' : `exit ${r.exitCode ?? 1}`;
+            return `${icon} ${r.tool}${c.reset} ${c.dim}(${lbl})${c.reset}`;
+          })
+          .join(` ${c.dim}·${c.reset} `);
+        console.log(`\n${summary}`);
+        const finalText = typeof ctx.metadata.toolFinalResponse === 'string' ? ctx.metadata.toolFinalResponse.trim() : '';
+        if (finalText) {
+          console.log(`\n${c.cyan}${c.bold}JARVIS${c.reset}\n${renderMarkdownToAnsi(finalText)}\n`);
+          history[history.length - 1] = { role: 'assistant', content: finalText };
+          sys.sessionStore.appendMessage(session.id, { role: 'assistant', content: finalText });
+          if (voice.isEnabled()) voice.speakNotice(finalText);
+        }
+      }
 
       if (ctx.metadata.fileCreated) {
         const f = ctx.metadata.fileCreated as any;
@@ -824,10 +1063,12 @@ async function runInteractiveRepl(initialVoiceMode = false) {
     }
   }
 
+  taskbar.stop();
   voice.stop();
   roam.exit();
   await roamDesktop.exit().catch(() => {});
   cliLogs.uninstall();
+  clearInterval(gitRefreshTimer);
   clearInterval(researchNotifications);
   rl.close();
   console.log(`\n${c.gray}Good day, sir.${c.reset}`);
@@ -1220,6 +1461,59 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
       break;
     }
 
+    case '/approve': {
+      if (sys.pendingApprovals.length === 0) {
+        console.log(`\n${c.dim}No pending mailbox confirmations right now.${c.reset}\n`);
+        break;
+      }
+      const item = sys.pendingApprovals[0];
+      console.log(`\n${c.yellow}${c.bold}Pending Confirmation (${sys.pendingApprovals.length} queued)${c.reset}`);
+      console.log(`  • ID:      ${c.cyan}${item.id}${c.reset} (${item.kind})`);
+      console.log(`  • Summary: ${item.summary}`);
+      if (item.detail) {
+        console.log(`  • Context: ${c.dim}${item.detail.replace(/\s+/g, ' ').slice(0, 260)}${c.reset}`);
+      }
+      console.log();
+
+      const answers = await askUserQuestion([
+        {
+          id: 'decision',
+          title: 'Mailbox Confirmation',
+          question: `Decision for ${item.id}:`,
+          options: [
+            'Approve (record & notify Friday)',
+            'Deny (keep blocked & record)',
+            'Skip for now',
+          ],
+        },
+      ]);
+      const decision = String(answers.decision ?? '');
+      if (decision.startsWith('Approve')) {
+        sys.pendingApprovals.shift();
+        await sys.fridayMailbox.appendBossNote(`Approved ${item.id}: ${item.summary.slice(0, 140)}`).catch(() => {});
+        await sys.fridayMailbox.sendToFriday({
+          type: 'note',
+          slug: `approved-${item.id.slice(-16)}`,
+          replyTo: item.id,
+          body: `Approved by Yashasvi regarding ${item.id}. Proceeding notes recorded in shared/boss-notes.md.`,
+        }).catch(() => {});
+        console.log(`\n${c.green}✓ Approved ${item.id} — recorded in boss-notes and notified Friday.${c.reset}\n`);
+      } else if (decision.startsWith('Deny')) {
+        sys.pendingApprovals.shift();
+        await sys.fridayMailbox.appendBossNote(`Denied ${item.id}: ${item.summary.slice(0, 140)}`).catch(() => {});
+        await sys.fridayMailbox.sendToFriday({
+          type: 'note',
+          slug: `denied-${item.id.slice(-16)}`,
+          replyTo: item.id,
+          body: `Denied by Yashasvi regarding ${item.id}. Leaving this blocked.`,
+        }).catch(() => {});
+        console.log(`\n${c.yellow}⛔ Denied ${item.id} — kept blocked and notified Friday.${c.reset}\n`);
+      } else {
+        console.log(`\n${c.dim}Skipped — still queued (Ctrl+A or /approve to review).${c.reset}\n`);
+      }
+      break;
+    }
+
     case '/friday': {
       const sub = rest.trim();
       const parts = sub.split(/\s+/);
@@ -1284,14 +1578,40 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
         break;
       }
 
+      if (action === 'digest') {
+        const digest = await buildMailboxDigest(sys.fridayMailbox);
+        const last = await getRecentMailboxThread(sys.fridayMailbox, 1);
+        console.log(`\n${c.cyan}${c.bold}FRIDAY ↔ JARVIS Digest${c.reset}`);
+        console.log(digest || `  ${c.dim}No mailbox activity yet.${c.reset}`);
+        if (last.length > 0) {
+          console.log(`\n${c.cyan}${c.bold}Latest Exchange (verbatim)${c.reset}`);
+          console.log(formatMailboxThread(last, 2000));
+        }
+        console.log();
+        break;
+      }
+
+      if (action === 'note' || action === 'decide') {
+        const noteText = parts.slice(1).join(' ').trim();
+        if (!noteText) {
+          console.log(`${c.yellow}Usage:${c.reset} /friday note <standing instruction for chat & mail>\n`);
+          break;
+        }
+        await sys.fridayMailbox.appendBossNote(noteText);
+        console.log(`\n${c.green}✓ Saved standing boss instruction to shared/boss-notes.md.${c.reset}\n`);
+        break;
+      }
+
       if (action === 'pause') {
         sys.fridayMailbox.setPaused(true);
+        await sys.fridayMailbox.appendBossNote('Auto-replies paused by Yashasvi.').catch(() => {});
         console.log(`\n${c.yellow}⏸ FRIDAY auto-replies paused.${c.reset} Incoming messages will still be archived.\n`);
         break;
       }
 
       if (action === 'resume') {
         sys.fridayMailbox.setPaused(false);
+        await sys.fridayMailbox.appendBossNote('Auto-replies resumed by Yashasvi.').catch(() => {});
         console.log(`\n${c.green}▶ FRIDAY auto-replies resumed.${c.reset}\n`);
         break;
       }
@@ -1299,6 +1619,7 @@ ${c.bold}Natural Language Agent Commands:${c.reset}
       if (action === 'end' || action === 'close') {
         const closingMsg = parts.slice(1).join(' ').trim() || undefined;
         const closed = await sys.fridayMailbox.forceEndConversation(closingMsg);
+        await sys.fridayMailbox.appendBossNote('Conversation ended with closing note; auto-replies paused.').catch(() => {});
         console.log(`\n${c.green}✓ Sent closing reply (${closed.fileName}) and paused auto-replies.${c.reset}\n`);
         break;
       }
@@ -1774,6 +2095,22 @@ async function runOneShot(prompt: string, voiceMode = false) {
 
     ctx.response = fullResponse;
     await sys.pipeline.runPostLlm(ctx);
+
+    if (Array.isArray(ctx.metadata.toolResults) && ctx.metadata.toolResults.length > 0) {
+      const results = ctx.metadata.toolResults as Array<{ tool: string; ok: boolean; denied?: boolean; tier: string; exitCode?: number }>;
+      const summary = results
+        .map((r) => {
+          const icon = r.denied ? `${c.yellow}⛔` : r.ok ? `${c.green}✓` : `${c.red}✖`;
+          const lbl = r.denied ? `denied (${r.tier})` : r.ok ? 'ok' : `exit ${r.exitCode ?? 1}`;
+          return `${icon} ${r.tool}${c.reset} ${c.dim}(${lbl})${c.reset}`;
+        })
+        .join(` ${c.dim}·${c.reset} `);
+      console.log(`\n${summary}`);
+      const finalText = typeof ctx.metadata.toolFinalResponse === 'string' ? ctx.metadata.toolFinalResponse.trim() : '';
+      if (finalText) {
+        console.log(`\n${renderMarkdownToAnsi(finalText)}\n`);
+      }
+    }
 
     if (ctx.metadata.fileCreated) {
       const f = ctx.metadata.fileCreated as any;

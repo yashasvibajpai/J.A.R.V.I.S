@@ -18,6 +18,13 @@ import {
   fridayMailboxMiddleware,
   fridayActionMiddleware,
 } from './engine/friday-middleware.js';
+import { ApprovalGate } from './services/ApprovalGate.js';
+import { ToolExecutor, resolveWorkspaceRoot } from './services/ToolExecutor.js';
+import {
+  toolPromptMiddleware,
+  toolActionMiddleware,
+} from './engine/tool-middleware.js';
+import { groundTruthMiddleware } from './engine/context-builder.js';
 import { loadCartridge, buildSystemPrompt } from './engine/personality.js';
 import {
   Pipeline,
@@ -112,6 +119,33 @@ if (telegram.isConfigured()) {
 
 const fridayMailbox = new FridayMailboxService({
   onNotice: (text) => console.log(text),
+  onCrucialEvent: (ev) => {
+    if (!telegram.isConfigured()) return;
+    const header =
+      ev.kind === 'blocked'
+        ? '⛔ FRIDAY Mailbox — Approval Required'
+        : ev.kind === 'decision_needed'
+          ? '❓ FRIDAY Mailbox — Decision Needed'
+          : ev.kind === 'failed'
+            ? '✖ FRIDAY Mailbox — Sweep Failure'
+            : '✅ FRIDAY Mailbox — Task Completed';
+    const parts = [
+      header,
+      `ID: ${ev.id}`,
+      ev.summary,
+      ...(ev.detail ? [`Context: ${ev.detail}`] : []),
+      'Inspect: /friday digest or /friday panel in CLI.',
+    ];
+    void telegram.sendMessage(parts.join('\n')).catch(() => {});
+  },
+});
+
+// Server mode uses a fail-closed ApprovalGate (read tools run; mutating/high-risk tools surface pendingAction)
+const serverApprovalGate = new ApprovalGate({ autoAllowRead: true });
+const serverToolExecutor = new ToolExecutor({
+  workspaceRoot: resolveWorkspaceRoot(process.cwd()),
+  extraAllowedRoots: [fridayMailbox.rootDir],
+  approvalGate: serverApprovalGate,
 });
 
 const webSearch = new WebSearchService();
@@ -126,8 +160,15 @@ if (gbrainService) {
   console.log('[init] ✓ GBrainService active (warming persistent MCP stdio client)');
 }
 
+const getActiveServerModelId = () => {
+  const last = chain.getLastUsedProvider();
+  if (last) return `${last.providerId}/${last.modelId}`;
+  const cap = chain.getCapabilities();
+  return cap.providerId && cap.modelId ? `${cap.providerId}/${cap.modelId}` : undefined;
+};
+
 // Build the message pipeline
-// Pre-LLM steps: observe → system prompt → toolCatalogue → filePrompt → calendar → profile
+// Pre-LLM steps: observe → system prompt → ground truth → toolCatalogue → filePrompt → calendar → profile
 //                → memory → knowledgeRAG → gbrain → webSearch → taskRecall → tokenTruncation
 // [LLM BOUNDARY]
 // Post-LLM steps (all async fire-and-forget): fileAction → openclawAction → memoryExtract
@@ -135,7 +176,15 @@ if (gbrainService) {
 const pipeline = new Pipeline()
   .use(observabilityMiddleware())
   .use(systemPromptMiddleware(systemPrompt))
+  .use(
+    groundTruthMiddleware({
+      getModelId: getActiveServerModelId,
+      repoRoot: resolveWorkspaceRoot(process.cwd()),
+      mailbox: fridayMailbox,
+    })
+  )
   .use(filePromptMiddleware())
+  .use(toolPromptMiddleware())
   .use(questionPromptMiddleware())
   .use(calendarMiddleware(profileStore))
   .use(profileInjectionMiddleware(profileStore))
@@ -149,6 +198,7 @@ const pipeline = new Pipeline()
   .markLlmBoundary()  // ← buildContext() stops here; streaming handles LLM itself
   .use(llmCallMiddleware(chain))
   // Post-LLM steps:
+  .use(toolActionMiddleware(serverToolExecutor, { llm: chain }))
   .use(fridayActionMiddleware(fridayMailbox))
   .use(fileActionMiddleware(fileService))
   // Fire-and-forget steps:
@@ -785,7 +835,14 @@ app.listen(PORT, '0.0.0.0', () => {
     console.log(`[init] ✓ Telegram two-way polling active (chatId: ${telegram.getDefaultChatId()})`);
   }
 
-  fridayMailbox.startAutoSweep(createDefaultFridayHandler(chain));
+  fridayMailbox.startAutoSweep(
+    createDefaultFridayHandler(chain, {
+      mailbox: fridayMailbox,
+      getModelId: getActiveServerModelId,
+      repoRoot: resolveWorkspaceRoot(process.cwd()),
+      systemPrompt,
+    })
+  );
   console.log(`[init] ✓ FRIDAY Mailbox auto-sweep active every ${fridayMailbox.getSweepIntervalMinutes()}m (${fridayMailbox.rootDir})`);
 });
 
