@@ -320,6 +320,32 @@ export function buildProviderRegistry(): ProviderProfile[] {
     console.log(`[registry] ✓ OpenRouter (${openrouterModel}) registered — ${tier} tier`);
   }
 
+  // FreeAI — OpenAI-compatible multi-provider free gateway
+  if (process.env.FREEAI_API_KEY && process.env.FREEAI_API_KEY.trim()) {
+    const freeaiModel = process.env.FREEAI_MODEL?.trim() || 'auto/coding:free';
+    const freeaiBaseUrl = process.env.FREEAI_BASE_URL?.trim() || 'https://www.freeai.com/api/v1';
+    const tier = freeaiModel.endsWith(':free') ? 'free' : 'paid';
+    profiles.push({
+      provider: new OpenAICompatibleAdapter({
+        apiKey: process.env.FREEAI_API_KEY.trim(),
+        baseURL: freeaiBaseUrl,
+        model: freeaiModel,
+        providerId: 'freeai',
+        contextWindow: 128_000,
+        supportsTools: false,
+      }),
+      providerId: 'freeai',
+      modelId: freeaiModel,
+      scores: { general: 7, coding: 8, reasoning: 7, creative: 6, quick: 7, tool_use: 5, embedding: 0 },
+      limits: { rpm: 20, rpd: 200, tokensPerDay: 1_000_000 },
+      state: freshState(),
+      tier,
+      contextWindow: 128_000,
+      preferredInputTokens: 6_000,
+    });
+    console.log(`[registry] ✓ FreeAI (${freeaiModel}) registered — ${tier} tier`);
+  }
+
   // Ollama Cloud — large models on remote infrastructure
   if (process.env.OLLAMA_CLOUD_API_KEY) {
     profiles.push({

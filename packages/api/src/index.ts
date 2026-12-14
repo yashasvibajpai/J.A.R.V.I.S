@@ -383,6 +383,15 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
       res.write(`data: ${JSON.stringify({ content: chunk })}\n\n`);
     }
 
+    ctx.response = fullResponse;
+    // Dispatch mail before closing the stream so the client and the session see its receipt.
+    const hasMail = fullResponse.includes('```friday_send');
+    if (hasMail) {
+      await pipeline.runPostLlm(ctx);
+      const receipts = ctx.metadata.mailboxReceipts as string[] | undefined;
+      if (receipts?.length) res.write(`data: ${JSON.stringify({ content: '\n\n' + receipts.join('\n') })}\n\n`);
+    }
+
     // ── Send done event with session metadata ────────────────────────────────
     res.write(`data: ${JSON.stringify({
       done: true,
@@ -397,17 +406,12 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
 
     // ── Persist assistant response ───────────────────────────────────────────
     if (sessionId && fullResponse) {
-      sessionStore.appendMessage(sessionId, { role: 'assistant', content: fullResponse });
+      sessionStore.appendMessage(sessionId, { role: 'assistant', content: ctx.response || fullResponse });
     }
 
-    // ── Kick off post-LLM extraction (async, non-blocking) ──────────────────
-    // Set the response on ctx so post-LLM middlewares have it.
-    ctx.response = fullResponse;
-    // runPostLlm() triggers openclawAction + all *Extraction middlewares.
-    // Those already use setImmediate internally — this returns immediately.
-    pipeline.runPostLlm(ctx).catch((err) => {
-      console.warn(`[stream] post-LLM pipeline error (non-fatal): ${err}`);
-    });
+    if (!hasMail) {
+      pipeline.runPostLlm(ctx).catch(err => console.warn('[stream] post-processing failed:', err));
+    }
 
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : 'Unknown error';
@@ -788,7 +792,7 @@ app.listen(PORT, '0.0.0.0', () => {
       return created.id;
     };
 
-    telegram.startPolling(async ({ chatId, text, replyToMessageId }) => {
+    telegram.startPolling(async ({ chatId, text, replyToMessageId, sentAt }) => {
       if (text === '/start' || text === '/help') {
         await telegram.sendMessage(
           'JARVIS online. Send any message to chat, reply to a verification prompt, or use /new to start a fresh session.',
@@ -803,12 +807,16 @@ app.listen(PORT, '0.0.0.0', () => {
         return;
       }
 
-      const bossAnswer = await fridayMailbox.submitBossAnswer(text, replyToMessageId).catch(() => null);
+      const bossAnswer = await fridayMailbox.submitBossAnswer(text, replyToMessageId, sentAt);
       if (bossAnswer) {
-        await telegram.sendMessage('✓ Sent your answer to FRIDAY.', { chatId });
+        await telegram.sendMessage(bossAnswer.receipt, { chatId });
         return;
       }
 
+      if (/^\/answer(?:\s|$)/i.test(text)) {
+        await telegram.sendMessage('No matching pending question. Use /answer <question-id> <reply>.', { chatId });
+        return;
+      }
       const sid = getOrCreateTelegramSession();
       await telegram.sendChatAction(chatId, 'typing');
       const history = sessionStore.getEffectiveHistory(sid).messages;

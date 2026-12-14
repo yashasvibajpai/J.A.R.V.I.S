@@ -39,7 +39,10 @@ test('BossQuestionQueue enqueues idempotently and matches 3-tier replies', async
     await queue.setTelegramMessageId(first.item.id, 4242);
 
     // Tier 3: single pending plain text
-    const singleMatch = await queue.matchIncomingReply('Wait until Monday morning.');
+    assert.equal(await queue.matchIncomingReply('Yes', 4243), null);
+    assert.equal(await queue.matchIncomingReply('What is on my calendar?'), null);
+    assert.equal(await queue.matchIncomingReply('Yes', undefined, Date.now() + 121_000), null);
+    const singleMatch = await queue.matchIncomingReply('Yes');
     assert.equal(singleMatch?.matchedBy, 'single_pending');
     assert.equal(singleMatch?.item.id, first.item.id);
 
@@ -301,7 +304,7 @@ test('extractBossQuestion isolates verbatim ask from wrapper instructions', () =
   assert.doesNotMatch(extracted, /Do not answer on his behalf/);
 });
 
-test('BossQuestionQueue dedupes identical pending questions and enforces CLI -> Telegram escalation', async () => {
+test('BossQuestionQueue preserves distinct tasks with identical questions and enforces CLI -> Telegram escalation', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'jarvis-bq-esc-'));
   try {
     const queue = new BossQuestionQueue(join(dir, 'boss-queue.json'));
@@ -321,8 +324,8 @@ test('BossQuestionQueue dedupes identical pending questions and enforces CLI -> 
       now: t0,
     });
     assert.equal(a.created, true);
-    assert.equal(b.created, false);
-    assert.equal((await queue.list('pending')).length, 1);
+    assert.equal(b.created, true);
+    assert.equal((await queue.list('pending')).length, 2);
 
     // Active CLI holds Telegram ping for 12m: no escalation at 4m
     const escActive4m = await queue.processEscalations({
@@ -337,7 +340,7 @@ test('BossQuestionQueue dedupes identical pending questions and enforces CLI -> 
       cliOpen: false,
       now: new Date(t0.getTime() + 4 * 60_000),
     });
-    assert.equal(escClosed4m.escalated.length, 1);
+    assert.equal(escClosed4m.escalated.length, 2);
     assert.equal(escClosed4m.escalated[0]?.id, a.item.id);
 
     // Relative age formatting

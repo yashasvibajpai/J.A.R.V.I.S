@@ -11,19 +11,26 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
+import { MailboxState } from './MailboxState.js';
 
 export type BossQuestionStatus = 'pending' | 'answered' | 'expired';
 
 export interface BossQuestionItem {
   id: string;
   mailboxTaskId: string;
+  continuation?: string;
+  reviewOnly?: boolean;
   questionVerbatim: string;
   askedAt: string;
   channel: 'telegram' | 'cli';
   priority?: 'low' | 'normal' | 'high';
   status: BossQuestionStatus;
   telegramMessageId?: number;
+  telegramDeliveredAt?: string;
+  telegramMessageIds?: number[];
+  answerDeliveryPending?: boolean;
+  escalationAttemptAt?: string;
   escalatedAt?: string;
   answer?: string;
   answeredAt?: string;
@@ -36,37 +43,51 @@ export interface BossQueueMatch {
   matchedBy: 'explicit_id' | 'telegram_reply' | 'single_pending';
 }
 
+function hourInTimeZone(date: Date, timeZone?: string): number {
+  const tz = timeZone ?? process.env.JARVIS_TIMEZONE;
+  if (tz) {
+    try {
+      const part = new Intl.DateTimeFormat('en-US', { hour: 'numeric', hour12: false, timeZone: tz })
+        .formatToParts(date)
+        .find((p) => p.type === 'hour')?.value;
+      const parsed = Number(part);
+      if (Number.isFinite(parsed)) return parsed % 24;
+    } catch {
+      // Fallback to host local timezone when configured tz is invalid
+    }
+  }
+  return date.getHours();
+}
+
+function isQuietHour(date: Date, timeZone?: string, startHour = 23, endHour = 7): boolean {
+  const hour = hourInTimeZone(date, timeZone);
+  return startHour > endHour
+    ? hour >= startHour || hour < endHour
+    : hour >= startHour && hour < endHour;
+}
+
 export class BossQuestionQueue {
   readonly filePath: string;
-  private writeLock: Promise<void> = Promise.resolve();
+  private readonly state: MailboxState;
 
-  constructor(filePath: string) {
+  constructor(filePath: string, state?: MailboxState) {
     this.filePath = filePath;
+    this.state = state ?? new MailboxState(dirname(filePath));
   }
 
-  private async withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const prev = this.writeLock;
-    let release!: () => void;
-    this.writeLock = new Promise<void>((res) => {
-      release = res;
-    });
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
+  withLock<T>(fn: () => Promise<T>): Promise<T> {
+    return this.state.locked('queue-' + basename(this.filePath), fn);
   }
 
   private async readAllUnsafe(): Promise<BossQuestionItem[]> {
     if (!existsSync(this.filePath)) return [];
-    try {
-      const raw = await readFile(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as BossQuestionItem[]) : [];
-    } catch {
-      return [];
+    const parsed = JSON.parse(await readFile(this.filePath, 'utf8'));
+    if (!Array.isArray(parsed) || parsed.some(i => !i || typeof i.id !== 'string' ||
+        typeof i.mailboxTaskId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(i.mailboxTaskId) ||
+        typeof i.questionVerbatim !== 'string' || !['pending', 'answered', 'expired'].includes(i.status))) {
+      throw new Error('Invalid Boss question queue');
     }
+    return parsed;
   }
 
   private async writeAllUnsafe(items: BossQuestionItem[]): Promise<void> {
@@ -83,7 +104,7 @@ export class BossQuestionQueue {
 
   async getByTaskId(mailboxTaskId: string): Promise<BossQuestionItem | undefined> {
     const all = await this.readAllUnsafe();
-    return all.find((i) => i.mailboxTaskId === mailboxTaskId);
+    return all.reverse().find(i => i.mailboxTaskId === mailboxTaskId);
   }
 
   async getById(id: string): Promise<BossQuestionItem | undefined> {
@@ -93,10 +114,12 @@ export class BossQuestionQueue {
 
   /**
    * Idempotently enqueues a boss verification item keyed by `mailboxTaskId`
-   * (or an identical pending normalized question so duplicate asks don't queue twice).
+   * so an answer remains tied to the assignment that asked the question.
    */
   async enqueue(params: {
     mailboxTaskId: string;
+    continuation?: string;
+    reviewOnly?: boolean;
     questionVerbatim: string;
     channel: 'telegram' | 'cli';
     priority?: 'low' | 'normal' | 'high';
@@ -104,19 +127,16 @@ export class BossQuestionQueue {
   }): Promise<{ item: BossQuestionItem; created: boolean }> {
     return this.withLock(async () => {
       const all = await this.readAllUnsafe();
-      const norm = params.questionVerbatim.replace(/\s+/g, ' ').trim().toLowerCase();
-      const existing = all.find(
-        (i) =>
-          i.mailboxTaskId === params.mailboxTaskId ||
-          (i.status === 'pending' && i.questionVerbatim.replace(/\s+/g, ' ').trim().toLowerCase() === norm)
-      );
+      const existing = all.find(item => item.mailboxTaskId === params.mailboxTaskId && item.continuation === params.continuation);
       if (existing) {
         return { item: existing, created: false };
       }
       const now = params.now ?? new Date();
       const item: BossQuestionItem = {
-        id: `bq-${randomUUID().slice(0, 6)}`,
+        id: `bq-${randomUUID()}`,
         mailboxTaskId: params.mailboxTaskId,
+        continuation: params.continuation,
+        reviewOnly: params.reviewOnly,
         questionVerbatim: params.questionVerbatim.trim(),
         askedAt: now.toISOString().replace(/\.\d{3}Z$/, 'Z'),
         channel: params.channel,
@@ -129,12 +149,15 @@ export class BossQuestionQueue {
     });
   }
 
-  async setTelegramMessageId(id: string, messageId: number): Promise<void> {
+  async setTelegramMessageId(id: string, messageId: number, now = new Date()): Promise<void> {
     await this.withLock(async () => {
       const all = await this.readAllUnsafe();
       const item = all.find((i) => i.id === id);
       if (!item) return;
+      item.telegramMessageIds = [...new Set([...(item.telegramMessageIds ?? []), ...(item.telegramMessageId ? [item.telegramMessageId] : []), messageId])];
       item.telegramMessageId = messageId;
+      item.telegramDeliveredAt = now.toISOString();
+      item.escalatedAt = item.telegramDeliveredAt;
       await this.writeAllUnsafe(all);
     });
   }
@@ -143,9 +166,9 @@ export class BossQuestionQueue {
    * Matches an incoming message from Yashasvi against pending queue items in priority order:
    *  1. Explicit `/answer <id> <text>`
    *  2. Telegram `replyToMessageId` matching a pending question's sent `telegramMessageId`
-   *  3. Exactly one item pending + non-command plain text
+   *  3. A short acknowledgement within two minutes of confirmed delivery of the sole pending prompt.
    */
-  async matchIncomingReply(text: string, replyToMessageId?: number): Promise<BossQueueMatch | null> {
+  async matchIncomingReply(text: string, replyToMessageId?: number, now = Date.now()): Promise<BossQueueMatch | null> {
     const trimmed = text.trim();
     if (!trimmed) return null;
 
@@ -165,15 +188,19 @@ export class BossQuestionQueue {
     }
 
     // 2. Telegram reply_to_message_id match
+    if (trimmed.startsWith('/')) return null;
     if (replyToMessageId !== undefined) {
-      const byReply = pending.find((i) => i.telegramMessageId === replyToMessageId);
+      const byReply = pending.find((i) => i.telegramMessageId === replyToMessageId || i.telegramMessageIds?.includes(replyToMessageId));
       if (byReply) {
         return { item: byReply, answerText: trimmed, matchedBy: 'telegram_reply' };
       }
+      return null;
     }
 
     // 3. Single pending item + plain text (ignore slash commands)
-    if (pending.length === 1 && !trimmed.startsWith('/')) {
+    const deliveredAt = Date.parse(pending[0].telegramDeliveredAt ?? '');
+    const age = now - deliveredAt;
+    if (pending.length === 1 && age >= -999 && age <= 120_000 && /^(yes|no|yep|nope|okay|ok|approved|denied)[.!]?$/i.test(trimmed)) {
       return { item: pending[0], answerText: trimmed, matchedBy: 'single_pending' };
     }
 
@@ -186,10 +213,36 @@ export class BossQuestionQueue {
       const item = all.find((i) => i.id === id);
       if (!item || item.status !== 'pending') return null;
       item.status = 'answered';
+      item.answerDeliveryPending = true;
       item.answer = answer.trim();
       item.answeredAt = now.toISOString().replace(/\.\d{3}Z$/, 'Z');
       await this.writeAllUnsafe(all);
       return item;
+    });
+  }
+
+  async acceptReply(text: string, replyToMessageId?: number, now = Date.now()): Promise<BossQueueMatch | null> {
+    return this.withLock(async () => {
+      const match = await this.matchIncomingReply(text, replyToMessageId, now);
+      if (!match) return null;
+      const all = await this.readAllUnsafe();
+      const item = all.find(q => q.id === match.item.id)!;
+      item.status = 'answered';
+      item.answer = match.answerText;
+      item.answeredAt = new Date(now).toISOString();
+      item.answerDeliveryPending = true;
+      await this.writeAllUnsafe(all);
+      return { ...match, item };
+    });
+  }
+
+  async confirmAnswerDelivery(id: string): Promise<void> {
+    await this.withLock(async () => {
+      const all = await this.readAllUnsafe();
+      const item = all.find(i => i.id === id);
+      if (!item?.answerDeliveryPending) return;
+      delete item.answerDeliveryPending;
+      await this.writeAllUnsafe(all);
     });
   }
 
@@ -207,6 +260,9 @@ export class BossQuestionQueue {
     escalateCliIdleMs?: number;
     escalateNoCliMs?: number;
     respectQuietHours?: boolean;
+    timeZone?: string;
+    quietHoursStart?: number;
+    quietHoursEnd?: number;
     now?: Date;
   }): Promise<{ escalated: BossQuestionItem[] }> {
     const now = opts?.now ?? new Date();
@@ -224,8 +280,9 @@ export class BossQuestionQueue {
         ? (opts?.escalateCliActiveMs ?? 12 * 60_000)
         : (opts?.escalateCliIdleMs ?? 10 * 60_000);
 
-    const hour = now.getHours();
-    const inQuietHours = opts?.respectQuietHours ? hour >= 23 || hour < 7 : false;
+    const inQuietHours = opts?.respectQuietHours
+      ? isQuietHour(now, opts.timeZone, opts.quietHoursStart, opts.quietHoursEnd)
+      : false;
 
     return this.withLock(async () => {
       const all = await this.readAllUnsafe();
@@ -233,12 +290,13 @@ export class BossQuestionQueue {
       let changed = false;
 
       for (const item of all) {
-        if (item.status !== 'pending' || item.escalatedAt) continue;
+        if (item.status !== 'pending' || item.telegramMessageId) continue;
+        if (item.escalationAttemptAt && nowMs - Date.parse(item.escalationAttemptAt) < 120_000) continue;
         if (inQuietHours && item.priority !== 'high') continue;
         const ageMs = nowMs - Date.parse(item.askedAt);
         if (Number.isNaN(ageMs) || ageMs < delayMs) continue;
 
-        item.escalatedAt = nowIso;
+        item.escalationAttemptAt = nowIso;
         escalated.push({ ...item });
         changed = true;
       }
@@ -257,6 +315,9 @@ export class BossQuestionQueue {
     reminderAfterMs?: number;
     expireAfterMs?: number;
     respectQuietHours?: boolean;
+    timeZone?: string;
+    quietHoursStart?: number;
+    quietHoursEnd?: number;
     now?: Date;
   }): Promise<{ reminders: BossQuestionItem[]; expired: BossQuestionItem[] }> {
     const reminderAfterMs = opts?.reminderAfterMs ?? 4 * 60 * 60 * 1000;
@@ -264,8 +325,9 @@ export class BossQuestionQueue {
     const now = opts?.now ?? new Date();
     const nowMs = now.getTime();
     const nowIso = now.toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const hour = now.getHours();
-    const inQuietHours = opts?.respectQuietHours ? hour >= 23 || hour < 7 : false;
+    const inQuietHours = opts?.respectQuietHours
+      ? isQuietHour(now, opts.timeZone, opts.quietHoursStart, opts.quietHoursEnd)
+      : false;
 
     return this.withLock(async () => {
       const all = await this.readAllUnsafe();

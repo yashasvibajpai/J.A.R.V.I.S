@@ -195,7 +195,7 @@ test('fridayMailboxMiddleware and fridayActionMiddleware inject context and disp
     await post(ctx, async () => {});
 
     assert.doesNotMatch(ctx.response, /friday_send/);
-    assert.match(ctx.response, /Dispatched to FRIDAY's inbox/);
+    assert.match(ctx.response, /Saved locally/);
 
     const status = await svc.getStatus();
     assert.equal(status.inboxPending.length, 1);
@@ -284,7 +284,11 @@ test('createDefaultFridayHandler allows token-budget questions, blocks real unsa
 
     const sweepWhilePaused = await svc.sweepOutbox(handler);
     assert.equal(sweepWhilePaused.processed.length, 1);
-    assert.equal(sweepWhilePaused.processed[0].status, 'archived');
+    assert.equal(sweepWhilePaused.processed[0].status, 'skipped');
+    const restarted = new FridayMailboxService({ rootDir: dir, gitSync: false });
+    assert.ok(restarted.isPaused());
+    restarted.setPaused(false);
+    assert.equal((await restarted.sweepOutbox(handler)).processed[0].status, 'replied');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

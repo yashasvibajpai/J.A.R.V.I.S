@@ -20,6 +20,8 @@ import { fileURLToPath } from 'url';
 import 'dotenv/config';
 import { nvidiaResearchKey, selectedNvidiaResearchModels } from '../engine/NvidiaResearchModels.js';
 import { contextualInsertionFunction } from '../engine/personalityGbrain.js';
+import { FridayMailboxService } from '../services/FridayMailboxService.js';
+import { formatRelativeAge } from '../services/BossQuestionQueue.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -105,6 +107,14 @@ async function checkLLMProviders(): Promise<boolean> {
     anyAvailable = true;
   } else {
     info('OPENROUTER_API_KEY not set (optional — free router fallback: openrouter/free)');
+  }
+
+  // FreeAI
+  if (process.env.FREEAI_API_KEY && process.env.FREEAI_API_KEY.trim()) {
+    pass(`FreeAI configured (${process.env.FREEAI_MODEL || 'auto/coding:free'})`);
+    anyAvailable = true;
+  } else {
+    info('FREEAI_API_KEY not set (optional — free gateway default: auto/coding:free)');
   }
 
   // Cerebras
@@ -246,6 +256,38 @@ async function gbrainDoctor(): Promise<boolean> {
   }
 }
 
+async function mailboxDoctor(): Promise<boolean> {
+  const svc = new FridayMailboxService({ gitSync: false });
+  if (!existsSync(svc.rootDir)) {
+    info(`Mailbox not initialized (${svc.rootDir})`);
+    return true;
+  }
+
+  try {
+    const h = await svc.inspectHealth();
+    pass(`Mailbox root: ${h.rootDir} (${h.isGitRepo ? h.remoteUrl || 'git, no remote' : 'local-only'})`);
+    if (h.sync.delivery === 'queued') {
+      warn(`Mailbox sync queued${h.sync.error ? `: ${h.sync.error}` : ''}`);
+    } else {
+      pass(`Mailbox sync state: ${h.sync.delivery}${h.sync.lastPull ? ` (last pull ${formatRelativeAge(h.sync.lastPull)})` : ''}`);
+    }
+    info(`Mailbox worker: ${h.workerBusy ? 'busy (lease held)' : 'idle'} · open work: ${h.openAssignmentsCount} · waiting Boss: ${h.waitingBossCount}`);
+    info(`Peer freshness: latest from FRIDAY ${h.latestFromFridayAt ? formatRelativeAge(h.latestFromFridayAt) : 'never'}`);
+
+    const badCount = h.invalidInbox.length + h.invalidOutbox.length;
+    if (badCount > 0) {
+      warn(`${badCount} malformed mailbox file(s) found (${[...h.invalidOutbox, ...h.invalidInbox].map((f) => `${f.fileName}: ${f.reason}`).join('; ')})`);
+    }
+    if (h.brokenRefs.length > 0) {
+      warn(`${h.brokenRefs.length} message(s) reference missing reply_to parents`);
+    }
+    return true;
+  } catch (err) {
+    warn(`Mailbox inspection warning: ${err instanceof Error ? err.message : String(err)}`);
+    return true;
+  }
+}
+
 // ─── Run ────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -264,10 +306,11 @@ async function main() {
   const personalityOk = await checkPersonality();
   const dataOk = await checkDataDir();
   const gbrainOk = await gbrainDoctor();
+  const mailboxOk = await mailboxDoctor();
 
   console.log('\n──────────────────────────────────────────────────');
 
-  const allOk = nodeOk && envOk && llmOk && personalityOk && dataOk && gbrainOk;
+  const allOk = nodeOk && envOk && llmOk && personalityOk && dataOk && gbrainOk && mailboxOk;
 
   if (allOk) {
     console.log('  🟢 JARVIS is ready.\n');

@@ -9,6 +9,7 @@
  *    dispatches them via `FridayMailboxService.sendToFriday()`, and commits/pushes to GitHub.
  */
 
+import { deliveryReceipt } from '../services/FridayMailboxService.js';
 import type { Middleware } from './pipeline.js';
 import type {
   FridayMailboxService,
@@ -21,6 +22,7 @@ import {
 } from './context-builder.js';
 
 const FRIDAY_MENTION_RE = /\b(friday|mailbox|inbox|outbox|jarvis-friday-link)\b/i;
+const EXPLAIN_ONLY_RE = /\b(?:explain|what is|how does|show (?:me )?(?:an? )?(?:example|syntax|format))\b.*\bfriday_send\b|\bfriday_send\b.*\b(?:syntax|format|example)\b/i;
 
 const FRIDAY_SEND_INSTRUCTIONS = `## FRIDAY ↔ JARVIS Async Mailbox (Spec v1)
 The J.A.R.V.I.S. host runtime GENUINELY runs \`FridayMailboxService\` in the background against the real private GitHub repo \`~/.jarvis/jarvis-friday-link\`, sweeping \`outbox/\` periodically and pushing replies to \`inbox/\`.
@@ -46,7 +48,9 @@ export function fridayMailboxMiddleware(mailbox: FridayMailboxService): Middlewa
       return;
     }
 
-    const thread = await getRecentMailboxThread(mailbox, 8).catch(() => []);
+    ctx.metadata.fridayDispatchAllowed = !EXPLAIN_ONLY_RE.test(ctx.userMessage);
+
+    const thread = await getRecentMailboxThread(mailbox, 8, true).catch(() => []);
     const status = await mailbox.getStatus().catch(() => null);
 
     const lines: string[] = [FRIDAY_SEND_INSTRUCTIONS];
@@ -79,6 +83,10 @@ export function fridayActionMiddleware(mailbox: FridayMailboxService): Middlewar
     await next();
 
     if (!ctx.response) return;
+    const allowed =
+      ctx.metadata.fridayDispatchAllowed ??
+      (FRIDAY_MENTION_RE.test(ctx.userMessage) && !EXPLAIN_ONLY_RE.test(ctx.userMessage));
+    if (!allowed) return;
 
     const regex = /```friday_send\s*\n([\s\S]*?)\n```/g;
     const actions: Array<{
@@ -88,22 +96,31 @@ export function fridayActionMiddleware(mailbox: FridayMailboxService): Middlewar
       priority: MailboxPriority;
       body: string;
     }> = [];
+    const errors: string[] = [];
 
     let match: RegExpExecArray | null;
     while ((match = regex.exec(ctx.response)) !== null) {
       try {
         const parsed = JSON.parse(match[1].trim());
-        const type: MailboxMessageType =
-          parsed.type === 'task' ||
-          parsed.type === 'question' ||
-          parsed.type === 'result' ||
-          parsed.type === 'note'
-            ? parsed.type
-            : 'note';
+        const rawType = parsed.type;
+        if (
+          rawType !== undefined &&
+          rawType !== 'task' &&
+          rawType !== 'question' &&
+          rawType !== 'result' &&
+          rawType !== 'note'
+        ) {
+          errors.push(`Rejected friday_send block: invalid message type "${String(rawType)}".`);
+          continue;
+        }
+        const type: MailboxMessageType = rawType ?? 'note';
         const priority: MailboxPriority =
           parsed.priority === 'low' || parsed.priority === 'high' ? parsed.priority : 'normal';
         const body = typeof parsed.body === 'string' ? parsed.body.trim() : '';
-        if (!body) continue;
+        if (!body) {
+          errors.push('Rejected friday_send block: empty body.');
+          continue;
+        }
         actions.push({
           type,
           slug: typeof parsed.slug === 'string' && parsed.slug.trim() ? parsed.slug : 'message',
@@ -111,14 +128,19 @@ export function fridayActionMiddleware(mailbox: FridayMailboxService): Middlewar
           priority,
           body,
         });
-      } catch {
-        // Ignore malformed friday_send JSON
+      } catch (err: any) {
+        errors.push(`Ignored malformed friday_send JSON: ${err?.message ?? 'parse error'}`);
       }
     }
 
-    if (actions.length === 0) return;
+    if (actions.length === 0 && errors.length === 0) return;
 
     ctx.response = ctx.response.replace(/```friday_send\s*\n[\s\S]*?\n```/g, '').trim();
+
+    for (const errMsg of errors) {
+      ctx.response += '\n\n⚠ ' + errMsg;
+      ((ctx.metadata.mailboxReceipts ??= []) as string[]).push(errMsg);
+    }
 
     for (const act of actions) {
       try {
@@ -129,9 +151,14 @@ export function fridayActionMiddleware(mailbox: FridayMailboxService): Middlewar
           replyTo: act.replyTo,
           priority: act.priority,
         });
-        ctx.response += `\n\n✓ Dispatched to FRIDAY's inbox (\`${sent.fileName}\`) and pushed to \`jarvis-friday-link\`.`;
+        const receipt = deliveryReceipt(sent);
+        ctx.response += '\n\n' + receipt;
+        const receipts = (ctx.metadata.mailboxReceipts ??= []) as string[];
+        receipts.push(receipt);
       } catch (err: any) {
-        ctx.response += `\n\n✖ Failed to send to FRIDAY: ${err?.message ?? String(err)}`;
+        const failure = 'Failed to send to FRIDAY: ' + (err?.message ?? String(err));
+        ctx.response += '\n\n' + failure;
+        ((ctx.metadata.mailboxReceipts ??= []) as string[]).push(failure);
       }
     }
   };

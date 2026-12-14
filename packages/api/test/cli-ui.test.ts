@@ -130,4 +130,6 @@ test('moveWordBoundary jumps cleanly across words and /approve matches autocompl
   assert.equal(moveWordBoundary(sample, 19, 1), sample.length);
 
   assert.ok(matchSlashCommands('/app').some((m) => m.cmd === '/approve'));
+  assert.ok(matchSlashCommands('/friday ').some((m) => m.cmd === '/friday doctor'));
+  assert.ok(matchSlashCommands('/friday qu').some((m) => m.cmd === '/friday questions'));
 });

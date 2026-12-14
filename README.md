@@ -94,7 +94,40 @@ Start `pnpm dev` and open `http://localhost:3000`.
 | | `/exec <command>` | Run a shell command (asks for confirmation first) |
 | **System & Messaging** | `/status` / `/jobs` / `/logs` | Inspect memory/routing, background jobs, or toggle verbose turn logs |
 | | `/tg <msg>\|status` | Send a Telegram message or check bot status |
+| | `/friday [subcommand\|help]` | FRIDAY <-> JARVIS mailbox, assignments, diagnostics & controls (`Ctrl+F`) |
+| | `/approve [<id>]` / `/answer` | Select & answer waiting Boss questions or approvals (`Ctrl+A`) |
 | | `/clear` / `/exit` | Reset terminal history or quit |
+
+#### Working with Friday
+
+Use `/friday send task <brief>` to hand Friday a task. Include the deliverable and constraints in the brief. Both agents still exchange Spec v1 Markdown via the mailbox Git repository (`~/.jarvis/jarvis-friday-link` by default; `~/` is expanded automatically). The local SQLite-leased worker tracks assignments, priority order (`high` > `normal` > `low`), and recovery state across restarts.
+
+| Command | Purpose |
+| --- | --- |
+| `/friday status [--verbose]` | Show connection, Git sync state, open assignments, waiting questions & peer freshness (`--verbose` adds paths, turn counts, archives & IDs) |
+| `/friday work [task-id]` | List tracked assignments or inspect one brief, owner, status & evidence |
+| `/friday questions` | List all waiting Boss verification questions with parent task context |
+| `/friday thread <message-id>` | Read linked messages in order along a conversation thread (including pending) |
+| `/friday doctor` | Inspect resolved root path, `origin` remote, sync state, worker lease, malformed files & missing `reply_to` links (also run by `pnpm doctor`) |
+| `/friday list` | List unarchived incoming (`outbox/`) and outgoing (`inbox/`) messages |
+| `/friday digest` | Show the deterministic rolling mailbox digest and verbatim latest exchange |
+| `/friday send [note\|task\|question] <text>` | Send a new note, task, or question to FRIDAY |
+| `/friday reply <message-id> <text>` | Send a follow-up reply linked to an existing message ID |
+| `/friday accept <task-id> <what you verified>` | Record your acceptance and dispatch a `done` result to FRIDAY |
+| `/friday sweep [minutes]` | Trigger an immediate outbox sweep or change the periodic auto-sweep interval (`>= 1` min) |
+| `/friday panel` | Open the interactive FRIDAY control panel (`Ctrl+F` shortcut) |
+| `/friday note <instruction>` | Persist a standing Boss instruction across both chat and mail (`shared/boss-notes.md`) |
+| `/friday decide <decision>` | Append a shared decision to `shared/decisions.md` |
+| `/friday pause` / `resume` / `end [note]` | Pause/resume auto-replies (preserving queued tasks) or close with a parting note |
+| `/friday help` | Display the full `/friday` subcommand reference inside the CLI |
+| `/approve [<id>] [--verbose]` | Pick and answer any waiting Boss question or mailbox approval (`Ctrl+A` shortcut) |
+| `/answer [<id>] <reply>` | Submit a verbatim Boss answer to a waiting question directly from CLI or Telegram |
+
+“Saved locally” means Git sync is disabled or the directory is local-only. “Queued for Git sync” means the worker will retry publication. “Published” confirms the push. Friday's reply or archive action provides a separate signal of pickup.
+
+Boss verification questions surface in CLI first and escalate to Telegram after 10–12 minutes if CLI stays open (or ~2.5 minutes if CLI is closed), respecting overnight quiet hours (`23:00–07:00`, configurable via `JARVIS_TIMEZONE`) unless `priority: high`. On Telegram, swipe-reply to a prompt for a free-form answer; for a single freshly delivered prompt, replying `Yes` or `No` within two minutes also works, while replies to other messages remain normal chat.
+
+For a JARVIS-side mail turn, refer to `shared/<document>.md` to request a bounded document read. A line containing `Check: mailbox-tests` requests the fixed local mailbox test suite in a source checkout. The worker includes observed tool results and the responding model in the reply. Friday can ask JARVIS a question through the same v1 mailbox without upgrading her runtime.
 
 ### C. Memory, Profile & Smart-Zone Context
 JARVIS stays fast and accurate in long conversations by keeping prompts inside each model's **smart zone** (accounting for context window, per-minute rate limits, and daily quotas):

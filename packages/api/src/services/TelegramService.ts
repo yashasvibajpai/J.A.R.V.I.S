@@ -64,6 +64,7 @@ export interface InboundTelegramMessage {
   text: string;
   username?: string;
   replyToMessageId?: number;
+  sentAt?: number;
 }
 
 const TELEGRAM_MAX_LENGTH = 4000;
@@ -286,6 +287,7 @@ export class TelegramService {
         messageId: msg.message_id,
         text: msg.text.trim(),
         username: msg.from?.username,
+        sentAt: msg.date * 1000,
         ...(msg.reply_to_message?.message_id !== undefined
           ? { replyToMessageId: msg.reply_to_message.message_id }
           : {}),

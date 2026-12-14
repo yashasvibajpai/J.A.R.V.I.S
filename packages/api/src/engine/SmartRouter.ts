@@ -585,6 +585,10 @@ export class SmartRouter implements LLMProvider {
   }
 
   async chat(messages: Message[], options?: LLMOptions): Promise<string> {
+    return (await this.chatWithMetadata(messages, options)).text;
+  }
+
+  async chatWithMetadata(messages: Message[], options?: LLMOptions): Promise<{ text: string; providerId: string; modelId: string }> {
     const normalized = normalizeMessages(messages);
     const userMessage = this.extractUserMessage(normalized);
     const taskType = options?.taskHint ?? classifyTask(userMessage, normalized);
@@ -608,7 +612,7 @@ export class SmartRouter implements LLMProvider {
         this.gate.complete(profile);
         this.lastUsedProvider = { providerId: profile.providerId, modelId: profile.modelId };
         console.log(`[router] ✓ ${profile.providerId}/${profile.modelId} responded (${taskType})`);
-        return result;
+        return { text: result, providerId: profile.providerId, modelId: profile.modelId };
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
         if (isRateLimitError(err)) {
