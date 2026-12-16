@@ -131,9 +131,26 @@ export function computeActionHash(action: ToolActionDescriptor): string {
     .digest('hex');
 }
 
-export function classifyGitAction(subcommand: string): ToolRiskTier {
+const DANGEROUS_GIT_FLAGS = /^(-d|-D|-m|-M|--delete|--move|--copy|--output(?:=|$)|--exec(?:=|$)|--set-upstream-to(?:=|$)|--unset-upstream|-f|--force)$/i;
+
+export function classifyGitAction(subcommand: string, args: string[] = []): ToolRiskTier {
   const sub = subcommand.trim().toLowerCase();
-  if (READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return 'read';
+  const loweredArgs = args.map((a) => a.trim().toLowerCase());
+
+  if (READ_ONLY_GIT_SUBCOMMANDS.has(sub)) {
+    if (loweredArgs.some((a) => DANGEROUS_GIT_FLAGS.test(a) || a === '-c')) {
+      return sub === 'branch' && loweredArgs.some((a) => a === '-d' || a === '-D' || a === '--delete')
+        ? 'high_risk'
+        : 'mutate';
+    }
+    if (sub === 'remote' && loweredArgs.some((a) => ['add', 'remove', 'rm', 'rename', 'set-url', 'prune', 'update'].includes(a))) {
+      return 'mutate';
+    }
+    if (sub === 'tag' && loweredArgs.some((a) => !['-l', '--list', '-n', '--sort', '--contains', '--points-at'].includes(a) && !a.startsWith('--format'))) {
+      return 'mutate';
+    }
+    return 'read';
+  }
   if (MUTATE_GIT_SUBCOMMANDS.has(sub)) return 'mutate';
   return 'high_risk';
 }
@@ -153,11 +170,11 @@ export function classifyShellCommand(rawCommand: string): ToolRiskTier {
 
   if (bin === 'git') {
     if (!arg1) return 'read';
-    return classifyGitAction(arg1);
+    return classifyGitAction(arg1, parts.slice(2));
   }
 
   if (bin === 'find') {
-    if (parts.some((p) => p === '-exec' || p === '-execdir' || p === '-delete' || p === '-ok')) {
+    if (parts.some((p) => ['-exec', '-execdir', '-delete', '-ok', '-fprint', '-fprintf', '-fls'].includes(p))) {
       return 'high_risk';
     }
     return 'read';
@@ -165,6 +182,7 @@ export function classifyShellCommand(rawCommand: string): ToolRiskTier {
 
   if (bin === 'node' || bin === 'pnpm' || bin === 'npm' || bin === 'npx') {
     if (arg1 === '-v' || arg1 === '--version') return 'read';
+    if (bin === 'node' && parts.some((p) => p === '-e' || p === '--eval')) return 'high_risk';
     if (bin === 'pnpm' && (arg1 === 'test' || arg1 === 'lint' || arg1 === 'build')) return 'mutate';
     if (arg1 === 'install' || arg1 === 'add' || arg1 === 'remove' || arg1 === 'uninstall' || arg1 === 'publish') {
       return 'high_risk';
@@ -256,10 +274,14 @@ export class ApprovalGate {
   }
 
   private issueGrant(actionHash: string): ApprovalGrant {
+    const now = Date.now();
+    for (const [id, existing] of this.grants) {
+      if (now > existing.expiresAt) this.grants.delete(id);
+    }
     const grant: ApprovalGrant = {
       id: `grant-${randomUUID()}`,
       actionHash,
-      expiresAt: Date.now() + this.grantTtlMs,
+      expiresAt: now + this.grantTtlMs,
     };
     this.grants.set(grant.id, grant);
     return grant;

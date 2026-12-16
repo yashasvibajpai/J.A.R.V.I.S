@@ -6,6 +6,7 @@ export class LanceVectorStore implements VectorStore {
   private db!: lancedb.Connection;
   private table!: lancedb.Table;
   private isInitialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(uri: string) {
     this.uri = uri;
@@ -13,17 +14,27 @@ export class LanceVectorStore implements VectorStore {
 
   async init(): Promise<void> {
     if (this.isInitialized) return;
-    this.db = await lancedb.connect(this.uri);
+    if (this.initPromise) return this.initPromise;
 
-    const tableNames = await this.db.tableNames();
-    
-    // We create a table with vector(dim) but LanceDB can infer schema off first insert.
-    // For safety, Lance prefers schema, but dropping in array works if table doesn't exist.
-    // We'll wait to create the table upon first insertion if it doesn't exist.
-    if (tableNames.includes('knowledge')) {
-      this.table = await this.db.openTable('knowledge');
+    this.initPromise = (async () => {
+      this.db = await lancedb.connect(this.uri);
+
+      const tableNames = await this.db.tableNames();
+
+      // We create a table with vector(dim) but LanceDB can infer schema off first insert.
+      // For safety, Lance prefers schema, but dropping in array works if table doesn't exist.
+      // We'll wait to create the table upon first insertion if it doesn't exist.
+      if (tableNames.includes('knowledge')) {
+        this.table = await this.db.openTable('knowledge');
+      }
+      this.isInitialized = true;
+    })();
+
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
     }
-    this.isInitialized = true;
   }
 
   async upsert(id: string, vector: number[], metadata?: Record<string, any>): Promise<void> {
@@ -40,9 +51,16 @@ export class LanceVectorStore implements VectorStore {
     } else {
       // LanceDB table merge/upsert requires strict matching, we'll delete and add or just add
       // Given simple setup, let's just delete by id to simulate upsert
+      const escapedId = id.replace(/'/g, "''");
       try {
-        await this.table.delete(`id = '${id}'`);
-      } catch (e) { /* ignore if not exists */ }
+        await this.table.delete(`id = '${escapedId}'`);
+      } catch (e: any) {
+        const msg = String(e?.message ?? e);
+        if (!/not found|does not exist/i.test(msg)) {
+          console.warn(`[lancedb] Unexpected error deleting id "${id}" during upsert:`, e);
+          throw e;
+        }
+      }
       await this.table.add(data);
     }
   }
@@ -78,7 +96,8 @@ export class LanceVectorStore implements VectorStore {
   async delete(id: string): Promise<void> {
     await this.init();
     if (!this.table) return;
-    await this.table.delete(`id = '${id}'`);
+    const escapedId = id.replace(/'/g, "''");
+    await this.table.delete(`id = '${escapedId}'`);
   }
   
   async count(): Promise<number> {

@@ -3,7 +3,6 @@ dist/
 .build/
 .env
 *.log
-packages/ai/venv/
 packages/api/data/
 packages/data/*
 

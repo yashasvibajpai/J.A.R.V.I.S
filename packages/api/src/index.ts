@@ -3,6 +3,7 @@ import cors from 'cors';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { mkdirSync } from 'fs';
+import { randomBytes } from 'crypto';
 import type { Request, Response } from 'express';
 import multer from 'multer';
 import type { Message } from '@jarvis/shared';
@@ -198,8 +199,29 @@ console.log('[init] ✓ Pipeline assembled: observe → systemPrompt → calenda
 // ─── Express Server ──────────────────────────────────────────────────────────
 
 const app: express.Express = express();
-app.use(cors());
-app.use(express.json());
+const allowedOrigins = new Set([
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  ...(process.env.ALLOWED_ORIGINS?.split(',').map(o => o.trim()).filter(Boolean) ?? []),
+]);
+app.use(cors({
+  origin: (origin, cb) => {
+    if (!origin || allowedOrigins.has(origin)) cb(null, true);
+    else cb(new Error(`Origin ${origin} not allowed by CORS`));
+  },
+}));
+app.use(express.json({ limit: '2mb' }));
+
+// Optional bearer token gate for /api routes (except health & OAuth callback) when JARVIS_API_TOKEN is set.
+const apiToken = process.env.JARVIS_API_TOKEN?.trim();
+if (apiToken) {
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health' || req.path === '/auth/google/callback') return next();
+    const auth = req.headers.authorization;
+    if (auth === `Bearer ${apiToken}`) return next();
+    res.status(401).json({ error: 'Unauthorized' });
+  });
+}
 
 // Health check
 app.get('/health', async (_req: Request, res: Response) => {
@@ -310,8 +332,8 @@ app.post('/api/chat', async (req: Request, res: Response) => {
         provider: lastUsed?.providerId ?? chain.getCapabilities().providerId,
         model: lastUsed?.modelId ?? chain.getCapabilities().modelId,
         memoriesRecalled: result.metadata.memoriesRecalled ?? 0,
-        memoriesExtracted: result.metadata.memoriesExtracted ?? 0,
-        tasksExtracted: result.metadata.tasksExtracted ?? 0,
+        memoriesExtracted: result.metadata.memoriesExtractionScheduled ?? result.metadata.memoriesExtracted ?? 0,
+        tasksExtracted: result.metadata.taskExtractionScheduled ?? result.metadata.tasksExtracted ?? 0,
         profileUpdated: result.metadata.profileUpdated ?? false,
         ragSources: result.metadata.ragSources || [],
         pendingAction: result.pendingAction,
@@ -375,41 +397,56 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     res.setHeader('Connection', 'keep-alive');
 
     // ── Stream from the enriched context ─────────────────────────────────────
+    let clientClosed = false;
+    req.on('close', () => { clientClosed = true; });
+
     const stream = chain.stream(ctx.messages);
     let fullResponse = '';
 
     for await (const chunk of stream) {
+      if (clientClosed) break;
       fullResponse += chunk;
       res.write(`data: ${JSON.stringify({ content: chunk })}\n\n`);
     }
 
     ctx.response = fullResponse;
-    // Dispatch mail before closing the stream so the client and the session see its receipt.
-    const hasMail = fullResponse.includes('```friday_send');
-    if (hasMail) {
+    // Run post-LLM actions (mail, tools, files) before closing the stream so the client and session see receipts/results.
+    const needsSyncPostLlm =
+      fullResponse.includes('```friday_send') ||
+      fullResponse.includes('```tool_call') ||
+      fullResponse.includes('```file_write') ||
+      fullResponse.includes('```pdf_create');
+    if (needsSyncPostLlm && !clientClosed) {
       await pipeline.runPostLlm(ctx);
-      const receipts = ctx.metadata.mailboxReceipts as string[] | undefined;
-      if (receipts?.length) res.write(`data: ${JSON.stringify({ content: '\n\n' + receipts.join('\n') })}\n\n`);
+      const finalResponse = ctx.response || fullResponse;
+      if (finalResponse.length > fullResponse.length) {
+        res.write(`data: ${JSON.stringify({ content: finalResponse.slice(fullResponse.length) })}\n\n`);
+      } else {
+        const receipts = ctx.metadata.mailboxReceipts as string[] | undefined;
+        if (receipts?.length) res.write(`data: ${JSON.stringify({ content: '\n\n' + receipts.join('\n') })}\n\n`);
+      }
     }
 
     // ── Send done event with session metadata ────────────────────────────────
-    res.write(`data: ${JSON.stringify({
-      done: true,
-      sessionId,
-      metadata: {
-        memoriesRecalled: ctx.metadata.memoriesRecalled ?? 0,
-        ragSources: ctx.metadata.ragSources || [],
-        contextBudget: ctx.metadata.contextBudget,
-      },
-    })}\n\n`);
-    res.end();
+    if (!clientClosed) {
+      res.write(`data: ${JSON.stringify({
+        done: true,
+        sessionId,
+        metadata: {
+          memoriesRecalled: ctx.metadata.memoriesRecalled ?? 0,
+          ragSources: ctx.metadata.ragSources || [],
+          contextBudget: ctx.metadata.contextBudget,
+        },
+      })}\n\n`);
+      res.end();
+    }
 
     // ── Persist assistant response ───────────────────────────────────────────
     if (sessionId && fullResponse) {
       sessionStore.appendMessage(sessionId, { role: 'assistant', content: ctx.response || fullResponse });
     }
 
-    if (!hasMail) {
+    if (!needsSyncPostLlm) {
       pipeline.runPostLlm(ctx).catch(err => console.warn('[stream] post-processing failed:', err));
     }
 
@@ -620,7 +657,10 @@ app.post('/api/knowledge/sync', async (_req: Request, res: Response) => {
 
 // ─── Voicebox Audio Endpoints ────────────────────────────────────────────────
 
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+});
 
 app.post('/api/voice/transcribe', upload.single('file'), async (req: Request, res: Response) => {
   try {
@@ -636,7 +676,8 @@ app.post('/api/voice/transcribe', upload.single('file'), async (req: Request, re
       body: formData,
       headers: {
         ...(process.env.VOICEBOX_HF_TOKEN ? { Authorization: `Bearer ${process.env.VOICEBOX_HF_TOKEN}` } : {})
-      }
+      },
+      signal: AbortSignal.timeout(15_000),
     });
     const data = await vbRes.json();
     if (!vbRes.ok) throw new Error(data.detail?.[0]?.msg || JSON.stringify(data));
@@ -664,18 +705,24 @@ app.post('/api/voice/synthesize', async (req: Request, res: Response) => {
         ...(process.env.VOICEBOX_HF_TOKEN ? { Authorization: `Bearer ${process.env.VOICEBOX_HF_TOKEN}` } : {})
       },
       body: JSON.stringify({ profile_id: process.env.VOICEBOX_PROFILE_ID, text, engine: "luxtts" }),
+      signal: AbortSignal.timeout(15_000),
     });
     const genData = await genRes.json();
     if (!genRes.ok) throw new Error(genData.detail?.[0]?.msg || JSON.stringify(genData));
+
+    let clientClosed = false;
+    req.on('close', () => { clientClosed = true; });
 
     // 2. Fetch resulting Audio Buffer (Voicebox generates async, returning 500 until complete)
     const generationId = genData.id;
     let audioRes;
     for (let attempts = 0; attempts < 60; attempts++) {
+      if (clientClosed) return;
       audioRes = await fetch(`${voiceUrl}/audio/${generationId}`, {
         headers: {
           ...(process.env.VOICEBOX_HF_TOKEN ? { Authorization: `Bearer ${process.env.VOICEBOX_HF_TOKEN}` } : {})
-        }
+        },
+        signal: AbortSignal.timeout(10_000),
       });
       if (audioRes.ok) break;
       await new Promise(r => setTimeout(r, 2000)); // Wait 2s between polls
@@ -700,7 +747,12 @@ app.post('/api/voice/synthesize', async (req: Request, res: Response) => {
 
 // ─── OAuth Endpoints ─────────────────────────────────────────────────────────
 
-app.get('/api/auth/google', async (req: Request, res: Response) => {
+const pendingOAuthStates = new Map<string, number>();
+const googleRedirectUri =
+  process.env.GOOGLE_REDIRECT_URI ||
+  `${process.env.PUBLIC_URL || `http://127.0.0.1:${PORT}`}/api/auth/google/callback`;
+
+app.get('/api/auth/google', async (_req: Request, res: Response) => {
   try {
     const { google } = await import('googleapis');
     if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
@@ -710,12 +762,20 @@ app.get('/api/auth/google', async (req: Request, res: Response) => {
     const oauth2Client = new google.auth.OAuth2(
       process.env.GOOGLE_CLIENT_ID,
       process.env.GOOGLE_CLIENT_SECRET,
-      'http://localhost:3001/api/auth/google/callback'
+      googleRedirectUri
     );
+    const now = Date.now();
+    for (const [k, exp] of pendingOAuthStates) {
+      if (exp < now) pendingOAuthStates.delete(k);
+    }
+    const state = randomBytes(24).toString('hex');
+    pendingOAuthStates.set(state, now + 10 * 60_000);
+
     const authUrl = oauth2Client.generateAuthUrl({
       access_type: 'offline',
       scope: ['https://www.googleapis.com/auth/calendar.readonly'],
-      prompt: 'consent' // Forces refresh token generation
+      prompt: 'consent', // Forces refresh token generation
+      state,
     });
     // Send user to Google Auth screen
     res.redirect(authUrl);
@@ -729,11 +789,19 @@ app.get('/api/auth/google/callback', async (req: Request, res: Response) => {
     const { google } = await import('googleapis');
     const code = req.query.code as string;
     const error = req.query.error as string;
+    const state = req.query.state as string;
 
     if (error) {
       res.status(400).json({ error: `Google OAuth error: ${error}`, details: req.query });
       return;
     }
+
+    const expiresAt = state ? pendingOAuthStates.get(state) : undefined;
+    if (!state || !expiresAt || expiresAt < Date.now()) {
+      res.status(403).json({ error: 'Invalid or expired OAuth state.' });
+      return;
+    }
+    pendingOAuthStates.delete(state);
 
     if (!code) {
       res.status(400).json({ error: 'No code found in request.', queryReceived: req.query });
@@ -743,7 +811,7 @@ app.get('/api/auth/google/callback', async (req: Request, res: Response) => {
     const oauth2Client = new google.auth.OAuth2(
       process.env.GOOGLE_CLIENT_ID,
       process.env.GOOGLE_CLIENT_SECRET,
-      'http://localhost:3001/api/auth/google/callback'
+      googleRedirectUri
     );
 
     const { tokens } = await oauth2Client.getToken(code);
@@ -764,7 +832,8 @@ app.get('/api/auth/google/callback', async (req: Request, res: Response) => {
 
 // ─── Start ───────────────────────────────────────────────────────────────────
 
-app.listen(PORT, '0.0.0.0', () => {
+const HOST = process.env.HOST || '127.0.0.1';
+app.listen(PORT, HOST, () => {
   console.log(`\n─────────────────────────────────────────────────`);
   console.log(`  ${cartridge.identity.name} API is online`);
   console.log(`  http://127.0.0.1:${PORT}`);

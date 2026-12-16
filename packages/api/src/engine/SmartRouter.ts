@@ -614,6 +614,7 @@ export class SmartRouter implements LLMProvider {
         console.log(`[router] ✓ ${profile.providerId}/${profile.modelId} responded (${taskType})`);
         return { text: result, providerId: profile.providerId, modelId: profile.modelId };
       } catch (err) {
+        this.gate.reconcile(profile, day, reservation, 0);
         lastError = err instanceof Error ? err : new Error(String(err));
         if (isRateLimitError(err)) {
           this.gate.triggerCooldown(profile, parseRetryAfter(err));
@@ -626,7 +627,7 @@ export class SmartRouter implements LLMProvider {
     }
 
     throw new Error(
-      `All ${this.registry.length} providers exhausted. Last error: ${lastError?.message}`
+      `All ${this.registry.length} providers exhausted. Last error: ${lastError?.message ?? 'No eligible provider available (quota or cooldown)'}`
     );
   }
 
@@ -787,6 +788,7 @@ export class SmartRouter implements LLMProvider {
         console.log(`[router] ✓ ${profile.providerId} stream complete (${taskType})`);
         return;
       } catch (err) {
+        this.gate.reconcile(profile, day, reservation, 0);
         lastError = err instanceof Error ? err : new Error(String(err));
         if (isRateLimitError(err)) {
           this.gate.triggerCooldown(profile, parseRetryAfter(err));
@@ -799,7 +801,7 @@ export class SmartRouter implements LLMProvider {
     }
 
     throw new Error(
-      `All providers failed to stream. Last error: ${lastError?.message}`
+      `All providers failed to stream. Last error: ${lastError?.message ?? 'No eligible provider available (quota or cooldown)'}`
     );
   }
 
@@ -811,24 +813,29 @@ export class SmartRouter implements LLMProvider {
       .filter((p) => Boolean(p.provider.embed) && this.gate.canUse(p))
       .sort((a, b) => (b.scores.embedding ?? 0) - (a.scores.embedding ?? 0));
 
+    const embedTokens = estimateTokens(text);
     for (const profile of candidates) {
-      if (this.gate.reserve(profile, estimateTokens(text)) === null) continue;
+      const day = this.gate.reserve(profile, embedTokens);
+      if (day === null) continue;
       try {
         console.log(`[router] embedding via ${profile.providerId}...`);
         const vector = await profile.provider.embed!(text);
         this.gate.complete(profile);
         return vector;
       } catch (err) {
+        this.gate.reconcile(profile, day, embedTokens, 0);
         lastError = err instanceof Error ? err : new Error(String(err));
         if (isRateLimitError(err)) {
           this.gate.triggerCooldown(profile, parseRetryAfter(err));
+        } else {
+          this.gate.fail(profile);
         }
         console.warn(`[router] ✗ ${profile.providerId} embedding failed: ${lastError.message}`);
       }
     }
 
     throw new Error(
-      `All providers failed to generate embeddings. Last error: ${lastError?.message}`
+      `All providers failed to generate embeddings. Last error: ${lastError?.message ?? 'No eligible embedding provider available'}`
     );
   }
 

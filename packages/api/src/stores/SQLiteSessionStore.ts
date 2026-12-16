@@ -34,6 +34,8 @@ export class SQLiteSessionStore {
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('busy_timeout = 5000');
+    this.db.pragma('foreign_keys = ON');
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
@@ -229,13 +231,20 @@ export class SQLiteSessionStore {
   }
 
   appendMessage(sessionId: string, message: Message): void {
-    const stmt = this.db.prepare(
-      'INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)'
-    );
-    stmt.run(uuidv4(), sessionId, message.role, message.content, Date.now());
+    const now = Date.now();
+    this.db.transaction(() => {
+      const stmt = this.db.prepare(
+        'INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)'
+      );
+      stmt.run(uuidv4(), sessionId, message.role, message.content, now);
 
-    // Update session timestamp
-    const updateStmt = this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?');
-    updateStmt.run(Date.now(), sessionId);
+      // Update session timestamp
+      const updateStmt = this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?');
+      updateStmt.run(now, sessionId);
+    })();
+  }
+
+  close(): void {
+    this.db.close();
   }
 }

@@ -187,12 +187,14 @@ export function contextCompactionMiddleware(
       ];
 
       let candidate = assemble(historyMsgs);
+      let candidateTokens = estimateTokens(candidate);
 
-      // Step 2: Hard safety guard — only drop oldest remaining turns if still above hardLimitTokens
-      while (historyMsgs.length > 1 && estimateTokens(candidate) > hardLimitTokens) {
-        historyMsgs.shift();
-        candidate = assemble(historyMsgs);
+      // Step 2: Hard safety guard — drop oldest turns in O(n) until within hardLimitTokens
+      while (historyMsgs.length > 1 && candidateTokens > hardLimitTokens) {
+        const dropped = historyMsgs.shift()!;
+        candidateTokens -= estimateTokens([dropped]);
       }
+      candidate = assemble(historyMsgs);
 
       ctx.messages = candidate;
       breakdown = computeContextBudget(ctx, budgetInfo);

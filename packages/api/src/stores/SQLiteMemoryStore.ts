@@ -134,6 +134,9 @@ export class SQLiteMemoryStore implements MemoryStore {
     }
 
     const row = this.db.prepare('SELECT * FROM memories WHERE id = ?').get(id) as any;
+    if (!row) {
+      throw new Error(`Memory not found: ${id}`);
+    }
     return this.rowToMemory(row);
   }
 

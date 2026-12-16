@@ -38,7 +38,7 @@ export function reminderHandler(
         printReminderAlert(reminder.description, reminder.triggerTime);
         if (telegram?.isConfigured()) {
           const time = reminder.triggerTime ? new Date(reminder.triggerTime).toLocaleString() : 'now';
-          void telegram.sendNotification('JARVIS Reminder', `${reminder.description}\nDue: ${time}`);
+          await telegram.sendNotification('JARVIS Reminder', `${reminder.description}\nDue: ${time}`);
         }
       } else {
         // Sweep: surface all reminders whose trigger_time has elapsed
@@ -53,7 +53,7 @@ export function reminderHandler(
           printReminderAlert(r.description, r.triggerTime);
           if (telegram?.isConfigured()) {
             const time = r.triggerTime ? new Date(r.triggerTime).toLocaleString() : 'now';
-            void telegram.sendNotification('JARVIS Reminder', `${r.description}\nDue: ${time}`);
+            await telegram.sendNotification('JARVIS Reminder', `${r.description}\nDue: ${time}`);
           }
         }
       }
@@ -122,8 +122,12 @@ export class JobRunner {
 
   // ─── Lifecycle ─────────────────────────────────────────────────────────────
 
+  private ticking = false;
+
   start(): void {
     if (this.timer) return; // already running
+    const recovered = this.queue.recoverStaleRunning();
+    if (recovered > 0) this.log(`[jobs] Recovered ${recovered} stale running job(s)`);
     this.log('[jobs] JobRunner started');
     // Run immediately on boot, then on each interval
     void this.tick();
@@ -163,26 +167,32 @@ export class JobRunner {
   // ─── Core tick ─────────────────────────────────────────────────────────────
 
   private async tick(): Promise<void> {
-    this.tickCount++;
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      this.tickCount++;
 
-    // Prune old done/failed rows periodically
-    if (this.tickCount % this.pruneEveryN === 0) {
-      const pruned = this.queue.prune();
-      if (pruned > 0) this.log(`[jobs] Pruned ${pruned} old job(s)`);
-    }
-
-    // Drain all due jobs in this tick
-    let job: Job | null;
-    while ((job = this.queue.claimNext()) !== null) {
-      await this.dispatch(job);
-    }
-
-    if (this.onTick) {
-      try {
-        await this.onTick();
-      } catch (err: any) {
-        this.log(`[jobs] ⚠️  onTick hook error: ${err?.message ?? String(err)}`);
+      // Prune old done/failed rows periodically
+      if (this.tickCount % this.pruneEveryN === 0) {
+        const pruned = this.queue.prune();
+        if (pruned > 0) this.log(`[jobs] Pruned ${pruned} old job(s)`);
       }
+
+      // Drain all due jobs in this tick
+      let job: Job | null;
+      while ((job = this.queue.claimNext()) !== null) {
+        await this.dispatch(job);
+      }
+
+      if (this.onTick) {
+        try {
+          await this.onTick();
+        } catch (err: any) {
+          this.log(`[jobs] ⚠️  onTick hook error: ${err?.message ?? String(err)}`);
+        }
+      }
+    } finally {
+      this.ticking = false;
     }
   }
 

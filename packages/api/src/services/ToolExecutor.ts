@@ -12,9 +12,9 @@
  */
 
 import { exec, execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { isAbsolute, dirname, relative, resolve } from 'node:path';
+import { basename, isAbsolute, dirname, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
   ApprovalGate,
@@ -94,10 +94,11 @@ export function sanitizeToolEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Nod
 
 function truncateOutput(raw: string): string {
   const scrubbed = scrubMailboxSecrets(raw);
-  if (Buffer.byteLength(scrubbed, 'utf8') <= MAX_OUTPUT_BYTES) {
+  const bytes = Buffer.from(scrubbed, 'utf8');
+  if (bytes.byteLength <= MAX_OUTPUT_BYTES) {
     return scrubbed;
   }
-  return `${scrubbed.slice(0, 15_000)}\n\n[Output truncated at 16 KB]`;
+  return `${bytes.subarray(0, 15_000).toString('utf8')}\n\n[Output truncated at 16 KB]`;
 }
 
 /**
@@ -123,26 +124,41 @@ export class ToolExecutor {
   private readonly timeoutMs: number;
 
   constructor(options: ToolExecutorOptions) {
-    this.workspaceRoot = resolve(options.workspaceRoot ?? resolveWorkspaceRoot(process.cwd()));
+    const resolveReal = (p: string) => {
+      const abs = resolve(p);
+      try { return realpathSync(abs); } catch { return abs; }
+    };
+    this.workspaceRoot = resolveReal(options.workspaceRoot ?? resolveWorkspaceRoot(process.cwd()));
     this.allowedRoots = [
       this.workspaceRoot,
-      ...(options.extraAllowedRoots ?? []).map((p) => resolve(p)),
+      ...(options.extraAllowedRoots ?? []).map(resolveReal),
     ];
     this.approvalGate = options.approvalGate;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
+  private resolveRealWithFallback(candidate: string): string {
+    try {
+      return realpathSync(candidate);
+    } catch {
+      const parent = dirname(candidate);
+      if (parent === candidate) return candidate;
+      return resolve(this.resolveRealWithFallback(parent), basename(candidate));
+    }
+  }
+
   private resolveSafeCwd(rawCwd?: unknown): string {
     if (typeof rawCwd !== 'string' || !rawCwd.trim()) return this.workspaceRoot;
     const candidate = isAbsolute(rawCwd) ? resolve(rawCwd) : resolve(this.workspaceRoot, rawCwd);
+    const realCandidate = this.resolveRealWithFallback(candidate);
     const allowed = this.allowedRoots.some((root) => {
-      const rel = relative(root, candidate);
+      const rel = relative(root, realCandidate);
       return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
     });
     if (!allowed) {
       throw new Error(`Path "${candidate}" is outside allowed workspace roots.`);
     }
-    return candidate;
+    return realCandidate;
   }
 
   async execute(call: ToolCallRequest): Promise<ToolExecutionResult> {
@@ -196,20 +212,24 @@ export class ToolExecutor {
     }
 
     try {
+      const info = await stat(target);
       let content: string;
       if (target.toLowerCase().endsWith('.pdf')) {
-        const info = await stat(target);
         if (info.size > 20_000_000) {
           return { tool: 'fs_read', ok: false, tier: 'read', output: `PDF exceeds 20 MB limit: ${target}` };
         }
         const bytes = await readFile(target);
         content = (await readResearchPdf(bytes, AbortSignal.timeout(55_000))).replace(/\f/g, '\n\n--- Page Break ---\n\n').trim();
       } else {
+        if (info.size > 10_000_000) {
+          return { tool: 'fs_read', ok: false, tier: 'read', output: `File exceeds 10 MB limit: ${target}` };
+        }
         content = await readFile(target, 'utf8');
       }
       const lines = content.split(/\r?\n/);
       const start = Math.max(1, Number(params.startLine) || 1);
-      const end = Math.min(lines.length, Number(params.endLine) || Math.min(lines.length, start + 249));
+      const rawEnd = Number(params.endLine) || Math.min(lines.length, start + 249);
+      const end = Math.max(start, Math.min(lines.length, rawEnd));
       const slice = lines.slice(start - 1, end).join('\n');
       return {
         tool: 'fs_read',
@@ -284,7 +304,7 @@ export class ToolExecutor {
     }
     args.push(...rawArgs);
 
-    const tier = classifyGitAction(sub);
+    const tier = classifyGitAction(sub, rawArgs);
     const summary = `git ${args.join(' ')} (in ${cwd})`;
     const action = { tool: 'git_action', cwd, params: { args } };
 

@@ -350,19 +350,20 @@ export function systemPromptMiddleware(systemPrompt: string): Middleware {
     const temporalContext = buildTemporalContext(new Date(), 'Asia/Kolkata');
     const dynamicSystemPrompt = `${systemPrompt}\n\n${temporalContext}`;
 
-    // Prepend system message if not already present
-    if (!ctx.messages.some((m) => m.role === 'system')) {
+    // Prepend core system prompt unless a non-compaction system message is already present.
+    // (Compaction checkpoints also use role: 'system', so they must not suppress the core persona/instructions.)
+    const coreSysMsg = ctx.messages.find(
+      (m) => m.role === 'system' && !m.content.startsWith('## Conversation Summary (Earlier Context)')
+    );
+    if (!coreSysMsg) {
       ctx.messages.unshift({ role: 'system', content: dynamicSystemPrompt });
     } else {
-      const sysMsg = ctx.messages.find((m) => m.role === 'system');
-      if (sysMsg) {
-        const marker = '## Temporal Context (Real-Time Clock)';
-        if (sysMsg.content.includes(marker)) {
-          const idx = sysMsg.content.indexOf(marker);
-          sysMsg.content = sysMsg.content.substring(0, idx).trim() + '\n\n' + temporalContext;
-        } else {
-          sysMsg.content += `\n\n${temporalContext}`;
-        }
+      const marker = '## Temporal Context (Real-Time Clock)';
+      if (coreSysMsg.content.includes(marker)) {
+        const idx = coreSysMsg.content.indexOf(marker);
+        coreSysMsg.content = coreSysMsg.content.substring(0, idx).trim() + '\n\n' + temporalContext;
+      } else {
+        coreSysMsg.content += `\n\n${temporalContext}`;
       }
     }
 

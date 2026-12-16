@@ -167,6 +167,19 @@ export default function Home() {
     }
   };
 
+  const audioUrlsRef = useRef<string[]>([]);
+
+  const revokeAllAudioUrls = useCallback(() => {
+    for (const url of audioUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    audioUrlsRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => revokeAllAudioUrls();
+  }, [revokeAllAudioUrls]);
+
   const playTTS = async (text: string, msgId: string) => {
     const msg = messages.find(m => m.id === msgId);
     if (msg?.audioUrl) {
@@ -184,6 +197,7 @@ export default function Home() {
       if (res.ok) {
         const audioBlob = await res.blob();
         const url = URL.createObjectURL(audioBlob);
+        audioUrlsRef.current.push(url);
         setMessages(prev => prev.map(m => m.id === msgId ? { ...m, audioUrl: url, isAudioLoading: false } : m));
         const audio = new Audio(url);
         audio.play().catch(e => console.error("Playback failed: ", e));
@@ -372,6 +386,7 @@ export default function Home() {
   const loadSessionChat = async (id: string) => {
     try {
       const res = await fetch(`${API_URL}/api/sessions/${id}/messages`);
+      if (!res.ok) return;
       const data = await res.json();
       const loadedMessages = data.messages.map((m: any) => ({
         id: crypto.randomUUID(),
@@ -379,6 +394,7 @@ export default function Home() {
         content: m.content,
         timestamp: new Date().toISOString()
       }));
+      revokeAllAudioUrls();
       setMessages(loadedMessages);
       setSessionId(id);
       setActivePanel("chat");
@@ -389,6 +405,7 @@ export default function Home() {
   };
 
   const createNewChat = () => {
+    revokeAllAudioUrls();
     setMessages([]);
     setSessionId(null);
     setActivePanel("chat");
@@ -412,6 +429,10 @@ export default function Home() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates)
       });
+      if (!res.ok) {
+        console.error(`Failed to update profile: HTTP ${res.status}`);
+        return;
+      }
       const data = await res.json();
       setProfile(data.profile);
     } catch { console.error("Failed to update profile"); }

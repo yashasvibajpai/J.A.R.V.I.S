@@ -107,17 +107,10 @@ export function taskExtractionMiddleware(
               console.warn(`[task:bg] failed to complete task ${action.content}`);
             }
           } else if (action.type === 'reminder_create') {
-            const created = await reminderStore.createReminder({
+            await reminderStore.createReminder({
               description: action.content,
-              completed: false
+              completed: false,
             });
-            if (jobQueue) {
-              jobQueue.enqueue({
-                type: 'reminder',
-                payload: { reminderId: created.id },
-                runAt: Date.now(),
-              });
-            }
             console.log(`[task:bg] created reminder: ${action.content}`);
           } else if (action.type === 'capture') {
             await captureStore.createCapture({

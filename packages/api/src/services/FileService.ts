@@ -1,5 +1,5 @@
 import { writeFileSync, readFileSync, readdirSync, statSync, mkdirSync, existsSync } from 'fs';
-import { resolve, dirname, basename, extname, isAbsolute } from 'path';
+import { resolve, dirname, basename, extname, isAbsolute, relative } from 'path';
 import { homedir } from 'os';
 import { PdfService, type PdfOptions } from './PdfService.js';
 
@@ -32,21 +32,48 @@ export class FileService {
     this.obsidianVaultPath = process.env.OBSIDIAN_VAULT_PATH;
   }
 
+  private isWithinBase(baseDir: string, targetPath: string): boolean {
+    const rel = relative(resolve(baseDir), resolve(targetPath));
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  }
+
+  private allowedReadRoots(): string[] {
+    return [
+      resolve(this.defaultDocDir),
+      resolve(process.cwd()),
+      ...(this.obsidianVaultPath ? [resolve(this.obsidianVaultPath)] : []),
+    ];
+  }
+
+  private assertWithinAllowedRoots(targetPath: string): string {
+    const resolved = resolve(targetPath);
+    if (!this.allowedReadRoots().some((root) => this.isWithinBase(root, resolved))) {
+      throw new Error(`Access denied: path "${targetPath}" is outside allowed directories.`);
+    }
+    return resolved;
+  }
+
   /**
-   * Resolves target destination file path.
-   * Redirects any repository-internal paths or relative paths to the user's Downloads directory.
+   * Resolves target destination file path within allowed directories.
    */
   private resolveTargetFile(filename: string, targetDir?: string): string {
     if (targetDir) {
-      return resolve(targetDir, basename(filename));
+      const resolved = resolve(targetDir, basename(filename));
+      if (!this.isWithinBase(targetDir, resolved)) {
+        throw new Error(`Path "${filename}" escapes target directory.`);
+      }
+      return resolved;
     }
 
     if (isAbsolute(filename)) {
-      // If an absolute path targets inside the repository workspace, redirect to Downloads
-      if (filename.startsWith(process.cwd())) {
-        return resolve(this.defaultDocDir, basename(filename));
+      const resolvedAbs = resolve(filename);
+      if (
+        this.isWithinBase(this.defaultDocDir, resolvedAbs) ||
+        (this.obsidianVaultPath && this.isWithinBase(this.obsidianVaultPath, resolvedAbs))
+      ) {
+        return resolvedAbs;
       }
-      return filename;
+      return resolve(this.defaultDocDir, basename(filename));
     }
 
     // Strip leading "documents/", "./documents/", or "./"
@@ -54,7 +81,11 @@ export class FileService {
       .replace(/^(\.\/)?documents[\\/]/, '')
       .replace(/^(\.\/)+/, '');
 
-    return resolve(this.defaultDocDir, cleaned);
+    const resolved = resolve(this.defaultDocDir, cleaned);
+    if (!this.isWithinBase(this.defaultDocDir, resolved)) {
+      throw new Error(`Path "${filename}" escapes documents directory.`);
+    }
+    return resolved;
   }
 
   /**
@@ -106,12 +137,15 @@ export class FileService {
    */
   async writeFile(filePath: string, content: string): Promise<FileWriteResult> {
     const fullPath = this.resolveTargetFile(filePath);
+    const ext = extname(fullPath).toLowerCase();
+    if (ext === '.pdf') {
+      return this.createPdf(basename(fullPath), content, dirname(fullPath));
+    }
     mkdirSync(dirname(fullPath), { recursive: true });
     writeFileSync(fullPath, content, 'utf-8');
 
     const stats = statSync(fullPath);
-    const ext = extname(fullPath).toLowerCase();
-    const type = ext === '.md' ? 'markdown' : ext === '.pdf' ? 'pdf' : 'text';
+    const type = ext === '.md' ? 'markdown' : 'text';
 
     return {
       path: fullPath,
@@ -132,34 +166,41 @@ export class FileService {
     const targetDir = subfolder
       ? resolve(this.obsidianVaultPath, subfolder)
       : this.obsidianVaultPath;
+    if (!this.isWithinBase(this.obsidianVaultPath, targetDir)) {
+      throw new Error(`Subfolder "${subfolder}" escapes Obsidian Vault.`);
+    }
 
     return this.createMarkdown(filename, content, targetDir);
   }
 
   /**
-   * Read file content.
+   * Read file content (restricted to allowed roots).
    */
   readFile(filePath: string): string {
-    let fullPath = filePath;
-    if (!existsSync(fullPath)) {
-      fullPath = this.resolveTargetFile(filePath);
+    const candidates = isAbsolute(filePath)
+      ? [filePath]
+      : [
+          this.resolveTargetFile(filePath),
+          resolve(process.cwd(), filePath),
+        ];
+
+    for (const candidate of candidates) {
+      const safePath = this.assertWithinAllowedRoots(candidate);
+      if (existsSync(safePath)) {
+        return readFileSync(safePath, 'utf-8');
+      }
     }
-    if (!existsSync(fullPath)) {
-      fullPath = resolve(process.cwd(), filePath);
-    }
-    if (!existsSync(fullPath)) {
-      throw new Error(`File does not exist: ${filePath}`);
-    }
-    return readFileSync(fullPath, 'utf-8');
+    throw new Error(`File does not exist: ${filePath}`);
   }
 
   /**
-   * List files in a directory (defaults to ~/Downloads).
+   * List files in a directory (defaults to ~/Downloads, restricted to allowed roots).
    */
   listFiles(dirPath?: string): Array<{ name: string; isDirectory: boolean; size: number }> {
-    const target = dirPath
+    const rawTarget = dirPath
       ? (dirPath === 'documents' || dirPath === './documents' ? this.defaultDocDir : resolve(process.cwd(), dirPath))
       : this.defaultDocDir;
+    const target = this.assertWithinAllowedRoots(rawTarget);
 
     if (!existsSync(target)) {
       return [];

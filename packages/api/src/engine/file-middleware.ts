@@ -53,10 +53,9 @@ export function filePromptMiddleware(): Middleware {
 export function fileActionMiddleware(fileService: FileService): Middleware {
   return async (ctx, next) => {
     if (ctx.response) {
-      // 1. Process PDF creation
-      const pdfRegex = /```pdf_create\s*\n([\s\S]*?)\n```/;
-      const pdfMatch = ctx.response.match(pdfRegex);
-      if (pdfMatch) {
+      // 1. Process all PDF creation blocks
+      const pdfRegex = /```pdf_create\s*\n([\s\S]*?)\n```/g;
+      for (const pdfMatch of [...ctx.response.matchAll(pdfRegex)]) {
         try {
           const payload = JSON.parse(pdfMatch[1]);
           const filename = payload.filename || 'document.pdf';
@@ -67,18 +66,17 @@ export function fileActionMiddleware(fileService: FileService): Middleware {
           const result = await fileService.createPdf(filename, markdown, undefined, title);
 
           const confirmation = `\n\n📄 **Document Generated**: \`${result.path}\` (${(result.size / 1024).toFixed(1)} KB)\n`;
-          ctx.response = ctx.response.replace(pdfRegex, confirmation).trim();
+          ctx.response = ctx.response.replace(pdfMatch[0], confirmation).trim();
           ctx.metadata.fileCreated = result;
         } catch (err: any) {
           console.error(`[file-service] PDF generation failed: ${err.message}`);
-          ctx.response = ctx.response.replace(pdfRegex, `\n\n⚠️ Failed to compile PDF: ${err.message}\n`).trim();
+          ctx.response = ctx.response.replace(pdfMatch[0], `\n\n⚠️ Failed to compile PDF: ${err.message}\n`).trim();
         }
       }
 
-      // 2. Process File write
-      const fileRegex = /```file_write\s*\n([\s\S]*?)\n```/;
-      const fileMatch = ctx.response.match(fileRegex);
-      if (fileMatch) {
+      // 2. Process all File write blocks
+      const fileRegex = /```file_write\s*\n([\s\S]*?)\n```/g;
+      for (const fileMatch of [...ctx.response.matchAll(fileRegex)]) {
         try {
           const payload = JSON.parse(fileMatch[1]);
           const filePath = payload.path || payload.filename || 'note.md';
@@ -88,11 +86,11 @@ export function fileActionMiddleware(fileService: FileService): Middleware {
           const result = await fileService.writeFile(filePath, content);
 
           const confirmation = `\n\n📝 **File Created**: \`${result.path}\` (${result.size} bytes)\n`;
-          ctx.response = ctx.response.replace(fileRegex, confirmation).trim();
+          ctx.response = ctx.response.replace(fileMatch[0], confirmation).trim();
           ctx.metadata.fileCreated = result;
         } catch (err: any) {
           console.error(`[file-service] File write failed: ${err.message}`);
-          ctx.response = ctx.response.replace(fileRegex, `\n\n⚠️ Failed to write file: ${err.message}\n`).trim();
+          ctx.response = ctx.response.replace(fileMatch[0], `\n\n⚠️ Failed to write file: ${err.message}\n`).trim();
         }
       }
     }

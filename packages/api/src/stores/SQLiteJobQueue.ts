@@ -46,6 +46,7 @@ export class SQLiteJobQueue {
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('busy_timeout = 5000');
     this.migrate();
   }
 
@@ -104,7 +105,7 @@ export class SQLiteJobQueue {
    */
   claimNext(): Job | null {
     const now = Date.now();
-    // Use a transaction so only one process ever grabs the same row
+    // Use an IMMEDIATE write transaction so concurrent pollers serialize cleanly
     const job = this.db.transaction(() => {
       const row = this.db
         .prepare(
@@ -123,7 +124,7 @@ export class SQLiteJobQueue {
         .run(updatedAt, row.id);
 
       return { ...row, status: 'running', updated_at: updatedAt };
-    })();
+    }).immediate();
 
     return job ? this.rowToJob(job) : null;
   }
@@ -140,31 +141,43 @@ export class SQLiteJobQueue {
    * Otherwise permanently mark failed.
    */
   markFailed(id: string, error: string): void {
+    this.db.transaction(() => {
+      const now = new Date().toISOString();
+      const row = this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as any;
+      if (!row) return;
+
+      const nextAttempts = row.attempts + 1;
+
+      if (nextAttempts < row.max_attempts) {
+        const backoffMs = Math.pow(2, nextAttempts) * 30_000; // 30s, 60s, 120s…
+        const nextRunAt = Date.now() + backoffMs;
+        this.db
+          .prepare(
+            `UPDATE jobs
+             SET status = 'pending', attempts = ?, run_at = ?, last_error = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .run(nextAttempts, nextRunAt, error, now, id);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE jobs
+             SET status = 'failed', attempts = ?, last_error = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .run(nextAttempts, error, now, id);
+      }
+    }).immediate();
+  }
+
+  /** Re-queue jobs left in 'running' state after an unclean shutdown */
+  recoverStaleRunning(maxAgeMs = 15 * 60_000): number {
+    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
     const now = new Date().toISOString();
-    const row = this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as any;
-    if (!row) return;
-
-    const nextAttempts = row.attempts + 1;
-
-    if (nextAttempts < row.max_attempts) {
-      const backoffMs = Math.pow(2, nextAttempts) * 30_000; // 30s, 60s, 120s…
-      const nextRunAt = Date.now() + backoffMs;
-      this.db
-        .prepare(
-          `UPDATE jobs
-           SET status = 'pending', attempts = ?, run_at = ?, last_error = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .run(nextAttempts, nextRunAt, error, now, id);
-    } else {
-      this.db
-        .prepare(
-          `UPDATE jobs
-           SET status = 'failed', attempts = ?, last_error = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .run(nextAttempts, error, now, id);
-    }
+    const result = this.db
+      .prepare(`UPDATE jobs SET status = 'pending', updated_at = ? WHERE status = 'running' AND updated_at <= ?`)
+      .run(now, cutoff);
+    return result.changes;
   }
 
   // ─── Read ─────────────────────────────────────────────────────────────────
