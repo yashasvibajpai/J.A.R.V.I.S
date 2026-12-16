@@ -238,12 +238,23 @@ function passagesFromHtml(html: string): ResearchSource['passages'] {
   }).filter(passage => passage.text.length > 35).slice(0, 80);
 }
 
+export function rewriteGitHubBlobPdf(input: string): string {
+  try {
+    const url = new URL(input);
+    if (url.hostname.toLowerCase() === 'github.com') {
+      const match = /^\/([^/]+)\/([^/]+)\/blob\/(.+\.pdf)$/i.exec(url.pathname);
+      if (match) return `https://raw.githubusercontent.com/${match[1]}/${match[2]}/${match[3]}`;
+    }
+  } catch { /* return unchanged */ }
+  return input;
+}
+
 export class ResearchSourceReader {
   async open(address: string, title: string, signal: AbortSignal): Promise<Omit<ResearchSource, 'id'>> {
     let url = canonicalResearchUrl(address);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
     for (let redirects = 0; redirects < 5; redirects++) {
-      const result = await download(url, deadline);
+      const result = await download(rewriteGitHubBlobPdf(url), deadline);
       if ('redirect' in result) {
         url = canonicalResearchUrl(result.redirect);
         continue;

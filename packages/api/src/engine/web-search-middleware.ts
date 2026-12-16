@@ -74,7 +74,7 @@ export function extractSearchKeywords(prompt: string): string {
  * Web Search Middleware (Pre-LLM)
  *
  * Automatically conducts real-time web searches for time-sensitive,
- * current event, or informational queries without requiring OpenClaw.
+ * current event, or informational queries.
  * Injects verified live search results directly into the system context.
  */
 export function webSearchMiddleware(

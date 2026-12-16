@@ -276,3 +276,45 @@ test('BossQuestionQueue quiet hours obey configured timezone', async t => {
   assert.equal(nightPing.escalated.length, 1);
   assert.equal(nightPing.escalated[0].mailboxTaskId, '20261213-180000-tz-urgent');
 });
+
+test('MailboxChecks and ToolExecutor extract readable text from PDFs in shared mailbox', async t => {
+  const { root, service } = await fixture(t);
+  await mkdir(service.sharedDir, { recursive: true });
+  const { FileService } = await import('../src/services/FileService.js');
+  const { runMailboxChecks } = await import('../src/services/MailboxChecks.js');
+  const { ApprovalGate } = await import('../src/services/ApprovalGate.js');
+  const { ToolExecutor } = await import('../src/services/ToolExecutor.js');
+
+  const files = new FileService(service.sharedDir);
+  await files.createPdf('sample-brief.pdf', '# Shared Brief\n\nJARVIS PDF mailbox extraction verified.');
+
+  const checks = await runMailboxChecks('Please review shared/sample-brief.pdf', service.sharedDir);
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].tool, 'read_shared');
+  assert.equal(checks[0].ok, true, checks[0].detail);
+  assert.match(checks[0].detail, /SHA256 [a-f0-9]{64}/);
+  assert.match(checks[0].detail, /JARVIS PDF mailbox extraction verified/);
+
+  const executor = new ToolExecutor({
+    workspaceRoot: root,
+    extraAllowedRoots: [service.rootDir],
+    approvalGate: new ApprovalGate({ autoAllowRead: true }),
+  });
+  const readRes = await executor.execute({
+    tool: 'fs_read',
+    params: { path: join(service.sharedDir, 'sample-brief.pdf') },
+  });
+  assert.equal(readRes.ok, true, readRes.output);
+  assert.match(readRes.output, /JARVIS PDF mailbox extraction verified/);
+  assert.doesNotMatch(readRes.output, /%PDF-/);
+
+  const { rewriteGitHubBlobPdf } = await import('../src/services/ResearchSourceReader.js');
+  assert.equal(
+    rewriteGitHubBlobPdf('https://github.com/org/repo/blob/main/docs/spec.pdf'),
+    'https://raw.githubusercontent.com/org/repo/main/docs/spec.pdf'
+  );
+  assert.equal(
+    rewriteGitHubBlobPdf('https://github.com/org/repo/blob/main/README.md'),
+    'https://github.com/org/repo/blob/main/README.md'
+  );
+});

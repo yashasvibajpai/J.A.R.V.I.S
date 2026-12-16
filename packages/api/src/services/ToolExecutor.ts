@@ -13,7 +13,7 @@
 
 import { exec, execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { isAbsolute, dirname, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -24,6 +24,7 @@ import {
   type ToolRiskTier,
 } from './ApprovalGate.js';
 import { scrubMailboxSecrets } from './FridayMailboxService.js';
+import { readResearchPdf } from './ResearchSourceReader.js';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -195,7 +196,17 @@ export class ToolExecutor {
     }
 
     try {
-      const content = await readFile(target, 'utf8');
+      let content: string;
+      if (target.toLowerCase().endsWith('.pdf')) {
+        const info = await stat(target);
+        if (info.size > 20_000_000) {
+          return { tool: 'fs_read', ok: false, tier: 'read', output: `PDF exceeds 20 MB limit: ${target}` };
+        }
+        const bytes = await readFile(target);
+        content = (await readResearchPdf(bytes, AbortSignal.timeout(55_000))).replace(/\f/g, '\n\n--- Page Break ---\n\n').trim();
+      } else {
+        content = await readFile(target, 'utf8');
+      }
       const lines = content.split(/\r?\n/);
       const start = Math.max(1, Number(params.startLine) || 1);
       const end = Math.min(lines.length, Number(params.endLine) || Math.min(lines.length, start + 249));

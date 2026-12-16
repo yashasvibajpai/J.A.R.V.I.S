@@ -156,7 +156,7 @@ const getActiveServerModelId = () => {
 // Pre-LLM steps: observe → system prompt → ground truth → toolCatalogue → filePrompt → calendar → profile
 //                → memory → knowledgeRAG → gbrain → webSearch → taskRecall → tokenTruncation
 // [LLM BOUNDARY]
-// Post-LLM steps (all async fire-and-forget): fileAction → openclawAction → memoryExtract
+// Post-LLM steps (all async fire-and-forget): fileAction → fridayAction → memoryExtract
 //                → taskExtract → profileExtract → gbrainExtract
 const pipeline = new Pipeline()
   .use(observabilityMiddleware())

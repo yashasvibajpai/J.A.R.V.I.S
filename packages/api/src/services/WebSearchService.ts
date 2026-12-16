@@ -1,7 +1,7 @@
 /**
  * WebSearchService — Native Real-Time Web Search & Financial Market Intelligence
  *
- * Provides real-time internet search capabilities without requiring OpenClaw.
+ * Provides native real-time internet search capabilities.
  * Features:
  *   1. Google News RSS: Zero-key, real-time live news for breaking events & current updates.
  *   2. DuckDuckGo HTML Search: Zero-key real web search with full article snippets and links.
