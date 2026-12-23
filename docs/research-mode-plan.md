@@ -1,6 +1,8 @@
 # JARVIS CLI deep research plan
 
-**Proposed · 20 November 2026 · Baseline commit `8197546`**
+**Proposed · 20 November 2026 · Baseline commit `8197546` · Updated through `10d1a06` (23 December 2026)**
+
+> **Implementation Status:** Phases 1–5 are **implemented and verified** (`research.test.ts`, `research-router.test.ts`). Deep research includes the detached `--research-worker`, quota-gated `SmartRouter` research pool (`NvidiaResearchModels.ts`), `ResearchSourceReader.ts` (public-IP SSRF guard, bounded HTML/PDF streaming, `pdftotext` + PDFKit fallback, and GitHub blob→raw PDF URL rewrite added in `e7b7459`), revisioned `ResearchWorkspace.ts`, `/research dashboard`, `/research diagnose`, `/research rebuild`, and `--action-plan`. Ongoing work is **Phase 6 live-web rubric calibration & evaluation**.
 
 Add an open-ended deep research mode that survives terminal exit and continues while there is relevant work worth doing. Let the agent stop when the evidence is sufficient or useful lines of inquiry are exhausted. Let the user read work in progress, redirect the investigation, challenge a finding, edit its documents, or stop it at any point. Preserve the existing tick-based brief and share configured free-provider allowances with foreground JARVIS features.
 

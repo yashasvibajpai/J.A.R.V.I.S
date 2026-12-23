@@ -1,26 +1,27 @@
 # J.A.R.V.I.S. Memory Architecture
 
-The JARVIS project implements a multi-tiered memory architecture designed to emulate natural recall while also supporting external knowledge bases. The system is broken down into three main types of memory: Short-Term, Long-Term, and External/Knowledge Memory.
+The JARVIS project implements a multi-tiered memory architecture combining bounded session history, persistent fact extraction, vector RAG over local Markdown notes, and an optional external GBrain entity graph.
 
-## 1. Short-Term Memory (Contextual History)
-**Implementation**: Pipeline Context (`packages/api/src/engine/pipeline.ts`)
+## 1. Short-Term Memory & Compaction Checkpoints
+**Implementation**: Pipeline Context & Token Compaction (`packages/api/src/engine/pipeline.ts`, `packages/api/src/engine/token-middleware.ts`, `packages/api/src/stores/SQLiteSessionStore.ts`)
 
-Short-term memory handles the immediate context of the current conversation. 
-- When a user sends a message, the `PipelineContext` is initialized with the `userMessage` and the current conversation `history`.
-- This array of messages flows through various middleware components in the pipeline (e.g., system prompt injection, LLM call) maintaining the immediate conversational state.
+Short-term memory manages the active conversation while keeping token usage inside each model's **Smart-Zone (<40% effective context budget)**:
+- `PipelineContext` carries the active `userMessage`, session history, and per-section `contextBudget` accounting (`observability.ts`).
+- When conversations grow beyond the target budget (or on manual `/compact` / `POST /api/sessions/:id/compact`), `contextCompactionMiddleware` summarizes older turns into a durable `session_compactions` checkpoint in `SQLiteSessionStore` (`getEffectiveHistory()`), preserving key decisions while keeping raw history intact in SQLite.
+- `systemPromptMiddleware` ensures the core persona prompt stays pinned alongside compaction checkpoints, and a linear safety-trim fallback protects against oversized turns.
 
-## 2. Long-Term Memory (Personalization & Facts)
-**Implementation**: Memory Middleware & Store (`packages/api/src/engine/memory-middleware.ts`, `packages/shared/src/adapters/MemoryStore.ts`)
+## 2. Long-Term Memory (Personalization, Facts & Entity Graph)
+**Implementation**: Memory Middleware, SQLite FTS5 & GBrain (`packages/api/src/engine/memory-middleware.ts`, `packages/api/src/stores/SQLiteMemoryStore.ts`, `packages/api/src/services/GBrainService.ts`)
 
-Long-term memory is how JARVIS "learns" about the user over time, persisting across sessions.
-- **Extraction (`memoryExtractionMiddleware`)**: After the LLM generates a response, the conversation is analyzed by an extraction prompt to pull out concrete facts. These facts are categorized into `fact`, `preference`, `event`, `goal`, `relationship`, or `context`.
-- **Storage**: The extracted facts are deduplicated using string similarity (Jaccard index) and saved to the `MemoryStore`. Currently, it uses a SQLite backend with FTS5 full-text search (with future plans to upgrade to Mem0 or Qdrant for vector-based retrieval).
-- **Recall (`memoryRecallMiddleware`)**: Before processing a new user message, JARVIS searches the `MemoryStore` for relevant past facts and injects them into the LLM's system prompt as "Relevant Memories."
+Long-term memory persists user facts and preferences across sessions:
+- **Extraction (`memoryExtractionMiddleware`)**: Runs asynchronously via `setImmediate()` after each turn, using validated parsing (`llm-output.ts`) to extract `fact`, `preference`, `event`, `goal`, `relationship`, or `context` entries.
+- **Storage & Deduplication**: Facts are deduplicated (Jaccard similarity) and saved in `SQLiteMemoryStore` (backed by SQLite + FTS5 full-text search). When `GBRAIN_ENABLED=true`, extracted facts are also mirrored into GBrain via `MEMORY_VERBS v1` (`remember`).
+- **Recall (`memoryRecallMiddleware`)**: Searches `SQLiteMemoryStore` before each LLM call and injects relevant past facts into context.
 
-## 3. External / Knowledge Memory (RAG)
-**Implementation**: Obsidian Crawler & Vector Store (`packages/api/src/services/ObsidianCrawler.ts`)
+## 3. External / Knowledge Memory (Obsidian RAG & GBrain)
+**Implementation**: `ObsidianCrawler` + `LanceVectorStore` + `GBrainService` (`packages/api/src/services/ObsidianCrawler.ts`, `packages/api/src/stores/LanceVectorStore.ts`, `packages/api/src/engine/knowledge-middleware.ts`, `packages/api/src/engine/gbrain-middleware.ts`, `packages/api/src/engine/context-distill.ts`)
 
-Knowledge memory provides JARVIS with access to external files, documents, and reference materials.
-- **Obsidian Crawler**: The system syncs an external Obsidian markdown vault. It walks the directory, hashes files to detect changes, and parses the markdown.
-- **Chunking & Embedding**: The markdown content is chunked and embedded into vectors using the LLM provider. The vector chunks include rich metadata (like file names and tags) to maximize context.
-- **Retrieval**: The vector embeddings are saved to a `VectorStore` enabling Retrieval-Augmented Generation (RAG). When the user asks a knowledge-based question, JARVIS can semantically search the vault and retrieve the relevant document chunks to answer the question accurately.
+Knowledge memory connects JARVIS to your local notes and past research:
+- **Obsidian Crawler & `LanceVectorStore`**: Walks `OBSIDIAN_VAULT_PATH`, hashes changed files via `SQLiteSyncStore`, chunks Markdown, generates embeddings via `SmartRouter`, and stores vectors in LanceDB (`LanceVectorStore`, with serialized `init()` and escaped filter predicates).
+- **Relevance Gating & Distillation**: `knowledgeMiddleware` filters vector hits by distance threshold (`<= 0.6`) and shields real-time external queries from stale vault matches. When `GBRAIN_ENABLED=true`, `gbrainMiddleware` queries `GBrainService` (warmed persistent MCP stdio client with CLI fallback) and distills large outputs through `distillColdContext()` so raw chunks do not bloat the main prompt.
+- **Scoped File & PDF Access**: `FileService` (`~/Downloads` + `OBSIDIAN_VAULT_PATH`) and `ResearchSourceReader` / `MailboxChecks` read Markdown and extract text from PDFs (`pdftotext` with PDFKit fallback) under strict path containment.

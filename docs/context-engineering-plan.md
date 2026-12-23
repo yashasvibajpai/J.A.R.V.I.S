@@ -1,5 +1,8 @@
 # Context Engineering Plan for J.A.R.V.I.S
 
+> **Status: Implemented (Phases 1–3 complete — commits `fd49bff`, `46b3073`, `6a325b3`, `10d1a06`).**
+> Verified by `packages/api/test/context-engineering.test.ts` and `packages/api/test/audit-fixes.test.ts`. In `10d1a06`, `systemPromptMiddleware` was further fixed so `session_compactions` checkpoint `system` messages never suppress the core `systemPrompt`, and the safety-trim fallback in `token-middleware.ts` was made `O(n)`.
+
 Based on Dex Horthy’s AI Engineer talk: [**"No Vibes Allowed: Solving Hard Problems in Complex Codebases"**](https://ai.engineer/talks/rmvDxxNubIg-context-engineering-for-complex-codebases).
 
 ---
@@ -23,8 +26,8 @@ From [`provider-registry.ts`](../packages/api/src/engine/provider-registry.ts) a
 | Tier | Configured Providers / Models in JARVIS | Raw `contextWindow` | Real Bottleneck | Target Smart-Zone Input Budget |
 | :--- | :--- | :--- | :--- | :--- |
 | **Local Small-Context** | `ollama-local` (`gemma4:e2B` default) | `8,192` | Small context window (`8k`) | **~3,200 tokens** (`40%` of 8k) |
-| **Small / TPM-Constrained Cloud** | `groq` (`qwen/qwen3.8-27b`), `nvidia-nim` (`nemotron-3.5-bolt-e4b`, `nemotron-3.5-lightning-30b-a3b`), `openrouter` (`openrouter/free`), `ollama-cloud` (`qwen3:32b-cloud`), `cerebras` (`llama3.3-70b`) | `65,536` – `1,000,000` | `groq` `TPM = 8,000`; `bolt-e4b` `preferredInputTokens = 4,000`; `lightning-30b` `preferredInputTokens = 6,000`; `openrouter` `200 RPD` | **~4,000 – 6,000 tokens** (governed by `preferredInputTokens` / `TPM * 0.65`) |
-| **Large-Window Free Cloud** | `google` (`gemini-2.5-flash`), `mistral-code` (`codestral-latest`), `nvidia-nim` large models (`nemotron-3.5-super-vl-120b`, `glm-5.3-flash`, `kimi-k3.1-pro`) | `256,000` – `1,000,000` | `google` `1M TPD` quota; `nvidia-nim` `24k TPM / 300k TPD`; reasoning degradation past ~40% | **~12,000 – 24,000 tokens** soft cap (prevents burning daily quota in 10 turns while staying well inside the smart zone) |
+| **Small / TPM-Constrained Cloud** | `groq` (`qwen/qwen3.8-27b`), `nvidia-nim` (`nemotron-3.5-bolt-e4b`, `nemotron-3.5-lightning-30b-a3b`), `gemma-4-31b-it` / `gemma-4-26b-a4b-it`, `openrouter` (`openrouter/free`), `freeai` (`auto/coding:free`), `ollama-cloud` (`qwen3:32b-cloud`), `cerebras` (`llama3.3-70b`) | `65,536` – `1,000,000` | `groq` `TPM = 8,000`; `gemma-4` `TPM = 15,000`; `bolt-e4b` `preferredInputTokens = 4,000`; `lightning-30b` `preferredInputTokens = 6,000`; `openrouter` `200 RPD` | **~4,000 – 8,000 tokens** (governed by `preferredInputTokens` / `TPM * 0.65`) |
+| **Large-Window Free Cloud** | `google` (`gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.5-flash`, `gemini-3-flash-preview`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`), `mistral-code` (`codestral-latest`), `nvidia-nim` large models (`nemotron-3.5-super-vl-120b`, `glm-5.3-flash`, `kimi-k3.1-pro`) | `256,000` – `1,000,000` | `google` tiered RPD/TPD (`20 RPD` flagship vs `500 RPD` flash-lite); `nvidia-nim` `24k TPM / 300k TPD`; reasoning degradation past ~40% | **~16,000 – 24,000 tokens** soft cap (prevents burning daily quota while staying inside the smart zone) |
 | **Paid Fallback** | `anthropic` (`claude-sonnet-4-20250514`), `openai` (`gpt-4o`) | `128,000` – `200,000` | Cost per token + ~40% reasoning degradation | **~24,000 – 48,000 tokens** soft cap (task-scaled for deep `coding` / `reasoning`) |
 
 **Core Formula:**

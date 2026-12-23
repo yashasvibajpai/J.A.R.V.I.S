@@ -1,6 +1,16 @@
 # JARVIS, Friday, and Yashasvi — mailbox review
 
-13 December 2026
+13 December 2026 *(Resolution status updated 23 December 2026)*
+
+> **Resolution Status (commits `ba193fb`, `6a325b3`, `e7b7459`, `10d1a06`):**
+> Most of the reliability, queue, thread, and verification issues raised in this audit have been implemented in code and verified in `packages/api/test/mailbox-reliability.test.ts` and `boss-queue.test.ts`:
+> - **Cross-process locking & state (`MailboxState.ts`):** SQLite lease (`tryLease` / `locked`) prevents concurrent sweeps from double-claiming tasks and persists worker control state & retry queues across restarts.
+> - **Durable queue, Telegram linking & resumption (`BossQuestionQueue.ts`, `TelegramService.ts`):** Tracks dependent tasks/questions cleanly, requires matched Telegram reply IDs or explicit question IDs (removing false single-pending hijacks), tracks confirmed notification delivery separately from process heartbeat, and avoids expanding scope without explicit Boss approval.
+> - **First-class assignments & thread context (`MailboxAssignments.ts`, `context-builder.ts`):** Tracks assignment owner/status/deliverable/evidence by causal thread, reads shared scratchpad paths (`boss/fridge-note` & `shared/boss-notes.md`), and preserves pending/ancestor context.
+> - **Bounded evidence checks & PDFs (`MailboxChecks.ts`, `ResearchSourceReader.ts`):** Reads referenced `shared/*.md` and `shared/*.pdf` (`pdftotext` + PDFKit fallback, `O_NOFOLLOW` containment) and supports bounded `Check: mailbox-tests` execution rather than trusting model-fabricated completion claims.
+> - **Streaming dispatch parity (`index.ts`, `friday-middleware.ts`):** Awaits `friday_send`, `tool_call`, `file_write`, and `pdf_create` execution before closing `/api/chat/stream` and persisting assistant responses.
+> - **Environment & doctor (`doctor.ts`, `.env.example`):** Expanded `/friday doctor` to check resolved mailbox root, Git sync/remote health, worker lease state, and malformed mail files.
+> - **Remaining external/future work:** Friday's external Muse half of the peer contract (explicit pickup acks & capability negotiation) and richer interactive CLI multiline attachment composer remain follow-up work.
 
 The three-way channel already supports substantive disagreement and a human clarification round trip. Its main weakness is what happens after a message arrives. A reply can consume a task, an acknowledgement can count as completion, and a human answer can disappear between recording it and delivering it. For dependable joint work, every accepted task needs an owner, a next step and a recoverable record of the evidence behind its outcome.
 

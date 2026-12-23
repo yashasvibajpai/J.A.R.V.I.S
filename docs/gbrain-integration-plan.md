@@ -1,6 +1,25 @@
 # GBrain Self-Hosted Integration & Upgrade Plan for J.A.R.V.I.S
 
+> **Status Update (23 December 2026 — commits `bb0198c`, `dc93b09`, `f840fae`, `e7b7459`):**
+> **Phase 1 and Core Phase 2 are implemented and tested (`packages/api/test/gbrain.test.ts`).** Legacy OpenClaw environment references that previously conflicted with `gbrain` subprocess calls were removed in `e7b7459`. Remaining items are external DB/service ops (Postgres migration, `gbrain watch`, HTTP MCP server, and a Web UI Brain drawer).
+
 Based on [`garrytan/gbrain#self-hosted`](https://github.com/garrytan/gbrain#self-hosted) (v0.60+ architecture: PGLite/Postgres + `pgvector`, MCP `gbrain serve`, `gbrain autopilot`, `MEMORY_VERBS v1`, and `gbrain watch`).
+
+---
+
+## Implementation Status Matrix
+
+| Work Item | Status | Current Implementation |
+| :--- | :--- | :--- |
+| Pre-LLM `gbrain query --json` + banner strip | **Done** (`bb0198c`) | `gbrain-middleware.ts` + `formatGBrainToolResult()` (`GBrainService.ts`) + `distillColdContext()` + real-time query shielding (`f840fae`) |
+| Non-blocking selective capture | **Done** (`bb0198c`) | `gbrainExtractionMiddleware` runs in `setImmediate()` gated by `shouldCaptureToGBrain()` |
+| Real GBrain health checks | **Done** (`bb0198c`) | `doctor.ts` runs `gbrain engine status --json` |
+| Persistent MCP client w/ warm-up & CLI fallback | **Done** (`bb0198c`, `dc93b09`) | `GBrainService.ts` warms up `gbrain serve` MCP stdio in background; falls back cleanly to CLI until ready |
+| `MEMORY_VERBS v1` fact mirroring | **Done** (`bb0198c`) | `memory-middleware.ts` mirrors extracted facts via `GBrainService.remember()` |
+| Research ↔ GBrain loop + `/brain` CLI | **Done** (`bb0198c`) | `ResearchEngine.ts` captures structured `research/<slug>` briefings; `jarvis-cli.ts` exposes `/brain` |
+| Clean `.env` / remove OpenClaw env noise | **Done** (`e7b7459`) | OpenClaw references stripped from workspace & config |
+| Host Postgres migration / `gbrain sync` Obsidian | **Pending (Ops)** | Optional host migration (`gbrain migrate --to postgres`, `gbrain autopilot --install`) |
+| `gbrain watch --json`, Web UI drawer, `--http` MCP | **Pending (Phase 3)** | Planned future enhancements |
 
 ---
 
